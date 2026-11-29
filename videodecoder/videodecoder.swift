@@ -10,6 +10,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import MediaExtension
+import VideoToolbox
 
 #if DEBUG
     let TRACE_VIDEODECODER: Bool = true
@@ -86,6 +87,8 @@ class VideoDecoder: NSObject, MEVideoDecoder {
 
     var params = avcodec_parameters_alloc()!
     var dec_ctx: UnsafeMutablePointer<AVCodecContext>?
+    private var nativeHEVC: NativeHEVCDecoder?
+    private var triedNativeHEVC = false
 
     // Cached pixel buffer config - rebuilt only when frame dimensions, color properties or HDR metadata change
     var pixelBufferKey: PixelBufferCacheKey? = nil
@@ -499,6 +502,19 @@ class VideoDecoder: NSObject, MEVideoDecoder {
                 assert(inFlight.count == 0, "Discontinuous seek with pending requests inFlight=\(self.inFlight.count)")
                 while let req = self.inFlight.popFirst() { req.value(nil, .frameDropped, MEError(.parsingFailure)) }
                 avcodec_flush_buffers(dec_ctx)  // Flush codec
+                nativeHEVC = nil
+                triedNativeHEVC = false
+            }
+
+            if !triedNativeHEVC {
+                triedNativeHEVC = true
+                if self.codecType == 0x6865_7631, formatDescription.dimensions.width >= 7680 {
+                    nativeHEVC = NativeHEVCDecoder(firstSample: sampleBuffer, inputFormat: formatDescription, manager: manager)
+                    if nativeHEVC != nil { pixelBufferKey = nil }
+                }
+            }
+            if let nativeHEVC {
+                return nativeHEVC.decode(sampleBuffer, discard: options.doNotOutputFrame, completion: completionHandler)
             }
 
             // Queue completionHandler for this item
@@ -987,6 +1003,236 @@ class VideoDecoder: NSObject, MEVideoDecoder {
                 )
             }()
         return config
+    }
+}
+
+// MARK: - Native HEVC decoding
+
+private final class NativeHEVCDecoder {
+    private let format: CMVideoFormatDescription
+    private let session: VTDecompressionSession
+    private let manager: MEVideoDecoderPixelBufferManager
+    private let configuration: [UInt8: Data]
+
+    init?(firstSample: CMSampleBuffer, inputFormat: CMVideoFormatDescription, manager: MEVideoDecoderPixelBufferManager) {
+        guard
+            let atoms = inputFormat.extensions[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] as? [CFString: Data],
+            let record = atoms["hvcC" as CFString], record.count >= 23
+        else {
+            logger.log("Native HEVC configuration unavailable in input")
+            return nil
+        }
+        guard record[21] & 3 == 3, record[17] & 7 == 0, record[18] & 7 == 0, record[22] == 0 else {
+            logger.log("Native HEVC configuration outside 8-bit, length-4, empty hvcC test path")
+            return nil
+        }
+        guard let block = firstSample.dataBuffer, let units = Self.nalUnits(block) else {
+            logger.log("Native HEVC could not parse first sample")
+            return nil
+        }
+        let parameters = Self.parameterSets(block, units)
+        guard let vps = parameters[32], let sps = parameters[33], let pps = parameters[34] else {
+            logger.log("Native HEVC first sample parameter types: \(String(describing: parameters.keys.sorted()), privacy: .public)")
+            return nil
+        }
+        var description: CMFormatDescription?
+        let status = vps.withUnsafeBytes { vpsBytes in
+            sps.withUnsafeBytes { spsBytes in
+                pps.withUnsafeBytes { ppsBytes in
+                    CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        allocator: nil, parameterSetCount: 3,
+                        parameterSetPointers: [vpsBytes, spsBytes, ppsBytes].map { $0.bindMemory(to: UInt8.self).baseAddress! },
+                        parameterSetSizes: [vps.count, sps.count, pps.count],
+                        nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &description
+                    )
+                }
+            }
+        }
+        guard status == noErr, let description, description.mediaSubType.rawValue == kCMVideoCodecType_HEVC else {
+            logger.error("Native HEVC configuration failed: \(status, privacy: .public)")
+            return nil
+        }
+        var decoder: VTDecompressionSession?
+        let pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        logger.notice("Native HEVC requesting a nested VideoToolbox session")
+        // Keep the existing FFmpeg decoder when a hardware session cannot be opened.
+        let specification = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true] as CFDictionary
+        let result = VTDecompressionSessionCreate(
+            allocator: nil, formatDescription: description, decoderSpecification: specification,
+            imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey: pixelFormat] as CFDictionary,
+            outputCallback: nil, decompressionSessionOut: &decoder
+        )
+        guard result == noErr, let decoder else {
+            logger.error("Native HEVC session creation failed: \(result, privacy: .public)")
+            return nil
+        }
+        var accelerated: CFTypeRef?
+        _ = VTSessionCopyProperty(
+            decoder, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+            allocator: nil, valueOut: &accelerated
+        )
+        logger.log("Native HEVC session created, hardware decode: \(accelerated as? Bool ?? false, privacy: .public)")
+        _ = VTSessionSetProperty(decoder, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        configuration = parameters
+        format = description
+        session = decoder
+        self.manager = manager
+        manager.pixelBufferAttributes = [
+            kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+            kCVPixelBufferWidthKey as String: Int(description.dimensions.width),
+            kCVPixelBufferHeightKey as String: Int(description.dimensions.height),
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as CFDictionary,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+    }
+
+    deinit {
+        VTDecompressionSessionWaitForAsynchronousFrames(session)
+        VTDecompressionSessionInvalidate(session)
+    }
+
+    func decode(
+        _ sample: CMSampleBuffer, discard: Bool,
+        completion: @escaping @Sendable (CVImageBuffer?, MEDecodeFrameStatus, (any Error)?) -> Void
+    ) {
+        guard let input = nativeSample(sample) else {
+            return completion(nil, .frameDropped, MEError(.parsingFailure))
+        }
+        // Submit frames without temporal processing. The client handles presentation order.
+        var flags: VTDecodeFrameFlags = ._EnableAsynchronousDecompression
+        if discard { flags.insert(._DoNotOutputFrame) }
+        let status = VTDecompressionSessionDecodeFrame(
+            session, sampleBuffer: input, flags: flags, infoFlagsOut: nil
+        ) { [manager] status, _, image, _, _ in
+            guard status == noErr else {
+                logger.error("Native HEVC decode failed: \(status, privacy: .public)")
+                return completion(nil, .frameDropped, discard ? nil : MEError(.parsingFailure))
+            }
+            guard !discard, let image else {
+                return completion(nil, .frameDropped, nil)
+            }
+            do {
+                let target = try manager.makePixelBuffer()
+                guard Self.copy(image, to: target) else {
+                    return completion(nil, .frameDropped, MEError(.internalFailure))
+                }
+                completion(target, [], nil)
+            } catch {
+                logger.error("Native HEVC pixel buffer allocation failed: \(error.localizedDescription, privacy: .public)")
+                completion(nil, .frameDropped, MEError(.allocationFailure))
+            }
+        }
+        // When submission fails, VideoToolbox does not run the output handler.
+        if status != noErr {
+            logger.error("Native HEVC submission failed: \(status, privacy: .public)")
+            return completion(nil, .frameDropped, discard ? nil : MEError(.parsingFailure))
+        }
+    }
+
+    private struct NALUnit {
+        let range: Range<Int>
+        let type: UInt8
+    }
+
+    private static func nalUnits(_ block: CMBlockBuffer) -> [NALUnit]? {
+        var data: UnsafeMutablePointer<Int8>?
+        var length = 0
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &data) == noErr,
+              let data, block.isContiguous
+        else { return nil }
+        let bytes = UnsafeRawPointer(data).assumingMemoryBound(to: UInt8.self)
+        var offset = 0
+        var units = [NALUnit]()
+        while offset < length {
+            guard length - offset >= 6 else { return nil }
+            let size = Int(UInt32(bigEndian: UnsafeRawPointer(bytes + offset).loadUnaligned(as: UInt32.self)))
+            guard size >= 2, size <= length - offset - 4 else { return nil }
+            let end = offset + 4 + size
+            units.append(NALUnit(range: offset..<end, type: (bytes[offset + 4] >> 1) & 63))
+            offset = end
+        }
+        return units
+    }
+
+    private static func parameterSets(_ block: CMBlockBuffer, _ units: [NALUnit]) -> [UInt8: Data] {
+        var sets = [UInt8: Data]()
+        for unit in units where (32...34).contains(unit.type) {
+            let size = unit.range.count - 4
+            guard size <= UInt16.max else { return [:] }
+            var parameter = Data(count: size)
+            guard parameter.withUnsafeMutableBytes({
+                CMBlockBufferCopyDataBytes(block, atOffset: unit.range.lowerBound + 4, dataLength: size, destination: $0.baseAddress!)
+            }) == noErr else { return [:] }
+            if let previous = sets[unit.type], previous != parameter { return [:] }
+            sets[unit.type] = parameter
+        }
+        return sets
+    }
+
+    private func nativeSample(_ sample: CMSampleBuffer) -> CMSampleBuffer? {
+        guard let block = sample.dataBuffer, let units = Self.nalUnits(block) else { return nil }
+        let content: CMBlockBuffer
+        if units.contains(where: { (32...34).contains($0.type) }) {
+            let sets = Self.parameterSets(block, units)
+            guard !sets.isEmpty, sets.allSatisfy({ configuration[$0.key] == $0.value }) else { return nil }
+            let pictures = units.filter { !(32...34).contains($0.type) }
+            var filtered: CMBlockBuffer?
+            guard CMBlockBufferCreateEmpty(allocator: nil, capacity: UInt32(pictures.count), flags: 0, blockBufferOut: &filtered) == noErr,
+                  let filtered
+            else { return nil }
+            for unit in pictures {
+                guard CMBlockBufferAppendBufferReference(filtered, targetBBuf: block, offsetToData: unit.range.lowerBound,
+                                                         dataLength: unit.range.count, flags: 0) == noErr
+                else { return nil }
+            }
+            content = filtered
+        } else {
+            content = block
+        }
+        var timing = CMSampleTimingInfo(duration: sample.duration, presentationTimeStamp: sample.presentationTimeStamp,
+                                        decodeTimeStamp: sample.decodeTimeStamp)
+        var size = CMBlockBufferGetDataLength(content)
+        var native: CMSampleBuffer?
+        guard size > 0,
+              CMSampleBufferCreateReady(
+                  allocator: nil, dataBuffer: content, formatDescription: format, sampleCount: 1,
+                  sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+                  sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &native
+              ) == noErr
+        else { return nil }
+        return native
+    }
+
+    private static func copy(_ source: CVPixelBuffer, to target: CVPixelBuffer) -> Bool {
+        guard CVPixelBufferGetPixelFormatType(source) == CVPixelBufferGetPixelFormatType(target),
+              CVPixelBufferGetPlaneCount(source) == 2, CVPixelBufferGetPlaneCount(target) == 2,
+              CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess
+        else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(target, []) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(target, []) }
+        for plane in 0..<2 {
+            guard let input = CVPixelBufferGetBaseAddressOfPlane(source, plane),
+                  let output = CVPixelBufferGetBaseAddressOfPlane(target, plane)
+            else { return false }
+            let rows = CVPixelBufferGetHeightOfPlane(source, plane)
+            let width = CVPixelBufferGetWidthOfPlane(source, plane)
+            let rowBytes = width * (plane == 0 ? 1 : 2)
+            let inputStride = CVPixelBufferGetBytesPerRowOfPlane(source, plane)
+            let outputStride = CVPixelBufferGetBytesPerRowOfPlane(target, plane)
+            guard rows == CVPixelBufferGetHeightOfPlane(target, plane), width == CVPixelBufferGetWidthOfPlane(target, plane),
+                  rowBytes <= inputStride, rowBytes <= outputStride
+            else { return false }
+            if inputStride == outputStride {
+                memcpy(output, input, rows * inputStride)
+            } else {
+                for row in 0..<rows {
+                    memcpy(output + row * outputStride, input + row * inputStride, rowBytes)
+                }
+            }
+        }
+        CVBufferPropagateAttachments(source, target)
+        return true
     }
 }
 
