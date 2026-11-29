@@ -15,6 +15,7 @@
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/hdr_dynamic_metadata.h>
 #include <libavutil/hdr_dynamic_vivid_metadata.h>
+#include <libavutil/hwcontext.h>
 #include <libswscale/swscale.h>
 
 // FFmpeg internals
