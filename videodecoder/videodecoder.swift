@@ -10,6 +10,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import MediaExtension
+import VideoToolbox
 
 #if DEBUG
     let TRACE_VIDEODECODER: Bool = true
@@ -86,6 +87,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
 
     var params = avcodec_parameters_alloc()!
     var dec_ctx: UnsafeMutablePointer<AVCodecContext>?
+    private var hardwareOutput: HardwareOutput?
 
     // Cached pixel buffer config - rebuilt only when frame dimensions, color properties or HDR metadata change
     var pixelBufferKey: PixelBufferCacheKey? = nil
@@ -392,6 +394,15 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             )
             throw MEError(.unsupportedFeature)
         }
+        if codecType == 0x6865_7631, formatDescription.dimensions.width >= 7680,
+            specifications[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String] as? Bool != false
+        {
+            // FFmpeg's default format selector retries with a software format if the hardware session cannot open.
+            let status = av_hwdevice_ctx_create(&dec_ctx!.pointee.hw_device_ctx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nil, nil, 0)
+            if status < 0 {
+                logger.info("VideoDecoder: VideoToolbox device unavailable (\(status, privacy: .public))")
+            }
+        }
         ret = avcodec_open2(dec_ctx, codec, nil)
         if ret < 0 {
             let error = AVERROR(errorCode: ret)
@@ -647,6 +658,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
                         }
                         if pixelBufferKey == nil {
                             // We've never seen an output frame.
+                            hardwareOutput = nil
                             pixelBufferKey = PixelBufferCacheKey(dec_ctx: dec_ctx!)  // best effort, may be updated later on a real frame
                             pixelBufferConfig = makePixelBufferConfig()
                             manager.pixelBufferAttributes = pixelBufferConfig!.pixelBufferAttributes
@@ -710,6 +722,13 @@ class VideoDecoder: NSObject, MEVideoDecoder {
     // MARK: - Frame conversion
 
     private func convertFrame(_ frame: inout UnsafeMutablePointer<AVFrame>) throws -> CVPixelBuffer {
+        if frame.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue {
+            return try copyHardwareFrame(frame)
+        }
+        if hardwareOutput != nil {
+            hardwareOutput = nil
+            pixelBufferKey = nil
+        }
         // Fix up color info on the decoded frame
         VideoDecoder.fixupColors(frame: frame)
 
@@ -778,6 +797,65 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             throw error!
         }
         return pixelBuffer
+    }
+
+    private struct HardwareOutput {
+        let width: Int
+        let height: Int
+        let pixelFormat: OSType
+    }
+
+    private func copyHardwareFrame(_ frame: UnsafePointer<AVFrame>) throws -> CVPixelBuffer {
+        // FFmpeg exposes the CVPixelBufferRef in data[3] for AV_PIX_FMT_VIDEOTOOLBOX.
+        guard let pointer = frame.pointee.data.3 else { throw MEError(.internalFailure) }
+        let source = Unmanaged<CVPixelBuffer>.fromOpaque(pointer).takeUnretainedValue()
+        let width = CVPixelBufferGetWidth(source)
+        let height = CVPixelBufferGetHeight(source)
+        let pixelFormat = CVPixelBufferGetPixelFormatType(source)
+        if hardwareOutput?.width != width || hardwareOutput?.height != height || hardwareOutput?.pixelFormat != pixelFormat {
+            hardwareOutput = HardwareOutput(width: width, height: height, pixelFormat: pixelFormat)
+            pixelBufferKey = nil
+            manager.pixelBufferAttributes = [
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as CFDictionary,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ]
+            logger.info("VideoDecoder: Using FFmpeg VideoToolbox hardware decoding")
+        }
+        let target = try manager.makePixelBuffer()
+        try Self.copyHardwarePlanes(from: source, to: target)
+        CVBufferPropagateAttachments(source, target)
+        return target
+    }
+
+    private static func copyHardwarePlanes(from source: CVPixelBuffer, to target: CVPixelBuffer) throws {
+        guard CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else { throw MEError(.internalFailure) }
+        defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(target, []) == kCVReturnSuccess else { throw MEError(.internalFailure) }
+        defer { CVPixelBufferUnlockBaseAddress(target, []) }
+        let planes = CVPixelBufferGetPlaneCount(source)
+        guard planes == 2, CVPixelBufferGetPlaneCount(target) == planes,
+            CVPixelBufferGetPixelFormatType(source) == CVPixelBufferGetPixelFormatType(target)
+        else { throw MEError(.internalFailure) }
+        for plane in 0..<planes {
+            let rows = CVPixelBufferGetHeightOfPlane(source, plane)
+            let sourceStride = CVPixelBufferGetBytesPerRowOfPlane(source, plane)
+            let targetStride = CVPixelBufferGetBytesPerRowOfPlane(target, plane)
+            guard rows == CVPixelBufferGetHeightOfPlane(target, plane),
+                CVPixelBufferGetWidthOfPlane(source, plane) == CVPixelBufferGetWidthOfPlane(target, plane),
+                let input = CVPixelBufferGetBaseAddressOfPlane(source, plane),
+                let output = CVPixelBufferGetBaseAddressOfPlane(target, plane)
+            else { throw MEError(.internalFailure) }
+            if sourceStride == targetStride {
+                memcpy(output, input, rows * sourceStride)
+            } else {
+                for row in 0..<rows {
+                    memcpy(output + row * targetStride, input + row * sourceStride, min(sourceStride, targetStride))
+                }
+            }
+        }
     }
 
     // Infer color info from the decoded frame. Make educated guesses for unspecified values.
