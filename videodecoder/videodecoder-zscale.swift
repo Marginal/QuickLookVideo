@@ -21,6 +21,7 @@ extension VideoDecoder {
         if filterGraph == nil {
             let error = zscaleSetup(frame: &frame.pointee, pixelBuffer: &pixelBuffer)
             guard error == nil else { return error! }
+            logger.log("VideoDecoder using zscale for format conversion")
         }
 
         /* push the decoded frame into the filtergraph */

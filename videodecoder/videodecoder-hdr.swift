@@ -16,7 +16,6 @@ extension VideoDecoder {
     // Planar YUV formats supported by hdrConvertToBiPlanar for HDR passthrough.
     // All input formats are converted to 10-bit biplanar for macOS display pipeline.
     private static let hdrFormats: Set<Int32> = [
-        AV_PIX_FMT_P010LE.rawValue,
         AV_PIX_FMT_YUV420P9LE.rawValue,
         AV_PIX_FMT_YUV420P10LE.rawValue,
         AV_PIX_FMT_YUV420P12LE.rawValue,
@@ -121,6 +120,8 @@ extension VideoDecoder {
             }
         }
 
+        logger.log("VideoDecoder using biplanar interleaving for format conversion")
+
         return PixelBufferConfig(
             pixelBufferAttributes: [
                 kCVPixelBufferWidthKey as String: pixelBufferKey.width as CFNumber,
@@ -131,6 +132,7 @@ extension VideoDecoder {
                 kCVPixelBufferMetalCompatibilityKey as String: kCFBooleanTrue as CFBoolean,
                 kCVBufferPropagatedAttachmentsKey as String: attachments as CFDictionary,
             ],
+            isVideoToolbox: false,
             bitDepth: bitDepth,
             uvShiftX: UInt32(hshift),
             uvShiftY: UInt32(vshift)
@@ -154,34 +156,6 @@ extension VideoDecoder {
         let status = CVPixelBufferLockBaseAddress(pixelBuffer, [])
         guard status == kCVReturnSuccess else {
             return CVReturnError(errorCode: Int(status), context: "CVPixelBufferLockBaseAddress")
-        }
-
-        // Frame is already biplanar P010. Just copy it.
-        if frame.pointee.format == AV_PIX_FMT_P010LE.rawValue {
-            // Copy Y plane rows
-            let srcYBase = UnsafeRawPointer(frame.pointee.data.0!)
-            let srcYStride = Int(frame.pointee.linesize.0)
-            let dstYBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)!
-            let dstYStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-            for row in 0..<srcHeight {
-                let srcPtr = UnsafeRawPointer(srcYBase).advanced(by: row * srcYStride)
-                let dstPtr = dstYBase.advanced(by: row * dstYStride)
-                memcpy(dstPtr, srcPtr, Swift.min(srcYStride, dstYStride))
-            }
-
-            // Copy interleaved UV plane rows
-            let srcUVBase = UnsafeRawPointer(frame.pointee.data.1!)
-            let srcUVStride = Int(frame.pointee.linesize.1)
-            let dstUVBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1)!
-            let dstUVStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
-            for row in 0..<uvHeight {
-                let srcPtr = UnsafeRawPointer(srcUVBase).advanced(by: row * srcUVStride)
-                let dstPtr = dstUVBase.advanced(by: row * dstUVStride)
-                memcpy(dstPtr, srcPtr, Swift.min(srcUVStride, dstUVStride))
-            }
-
-            CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
-            return nil
         }
 
         // Calculate the bit shift to convert source bit depth to P010's left-justified 10-bit layout.
@@ -249,7 +223,7 @@ extension VideoDecoder {
     //   white_point[2] (uint16, units of 0.00002)
     //   max_display_mastering_luminance (uint32, units of 0.0001 cd/m²)
     //   min_display_mastering_luminance (uint32, units of 0.0001 cd/m²)
-    private static func serializeMasteringDisplayMetadata(_ mdm: AVMasteringDisplayMetadata) -> Data? {
+    static func serializeMasteringDisplayMetadata(_ mdm: AVMasteringDisplayMetadata) -> Data? {
         guard mdm.has_primaries != 0 || mdm.has_luminance != 0 else { return nil }
 
         var bytes = Data(count: 24)
@@ -284,7 +258,7 @@ extension VideoDecoder {
     // Serialize AVContentLightMetadata to 4 bytes big-endian matching HEVC SEI content light level info, or nil if empty.
     //   max_content_light_level (uint16)
     //   max_pic_average_light_level (uint16)
-    private static func serializeContentLightLevel(_ cll: AVContentLightMetadata) -> Data? {
+    static func serializeContentLightLevel(_ cll: AVContentLightMetadata) -> Data? {
         guard cll.MaxCLL > 0 || cll.MaxFALL > 0 else { return nil }
 
         var bytes = Data(count: 4)
@@ -300,7 +274,7 @@ extension VideoDecoder {
     //   ambient_illuminance (uint32, units of 0.0001 lux)
     //   ambient_light_x (uint16, units of 0.00002)
     //   ambient_light_y (uint16, units of 0.00002)
-    private static func serializeAmbientViewingEnvironment(_ ave: AVAmbientViewingEnvironment) -> Data? {
+    static func serializeAmbientViewingEnvironment(_ ave: AVAmbientViewingEnvironment) -> Data? {
         let illuminance = UInt32(clamping: Int64(av_q2d(ave.ambient_illuminance) * 10000.0 + 0.5))
         guard illuminance > 0 else { return nil }
 

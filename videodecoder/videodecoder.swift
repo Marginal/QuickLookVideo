@@ -397,6 +397,16 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             )
             throw MEError(.unsupportedFeature)
         }
+
+        // Use VideoToolbox acceleration if available and supported for this codec
+        ret = av_hwdevice_ctx_create(&dec_ctx!.pointee.hw_device_ctx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nil, nil, 0)
+        if ret < 0 {
+            let error = AVERROR(errorCode: ret)
+            logger.warning("VideoDecoder: VideoToolbox device unavailable (\(error.localizedDescription)")
+        } else {
+            dec_ctx!.pointee.hwaccel_flags |= AV_HWACCEL_FLAG_IGNORE_LEVEL | AV_HWACCEL_FLAG_ALLOW_HIGH_DEPTH
+        }
+
         ret = avcodec_open2(dec_ctx, codec, nil)
         if ret < 0 {
             let error = AVERROR(errorCode: ret)
@@ -753,6 +763,17 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             throw error
         }
 
+        // VideoToolbox passthrough: copy frame's CVPixelBuffer
+        if pixelBufferConfig!.isVideoToolbox {
+            if let error = vtCopyFrame(frame: frame, pixelBuffer: pixelBuffer) {
+                logger.error(
+                    "VideoDecoder at dts:\(dts, privacy: .public) pts:\(pts, privacy: .public) decodeFrame: VideoToolbox conversion failed: \(error.localizedDescription, privacy: .public)"
+                )
+                throw error
+            }
+            return pixelBuffer
+        }
+
         // HDR passthrough: shift and interleave into biplanar pixel buffer
         if pixelBufferConfig!.isHDR {
             if let error = hdrConvertToBiPlanar(frame: frame, pixelBuffer: pixelBuffer) {
@@ -867,11 +888,12 @@ class VideoDecoder: NSObject, MEVideoDecoder {
     // Includes the fully-built pixelBufferAttributes dictionary for MEVideoDecoderPixelBufferManager.
     struct PixelBufferConfig {
         let pixelBufferAttributes: [String: Any]
-        // HDR conversion parameters. nil for SDR frames.
+        var isHDR: Bool { bitDepth > 8 }
+        let isVideoToolbox: Bool
+        // HDR conversion parameters. n/a for SDR frames.
         let bitDepth: UInt32
         let uvShiftX: UInt32  // 0=n/a,444, 1=422,420
         let uvShiftY: UInt32  // 0=n/a,444,422, 1=420
-        var isHDR: Bool { bitDepth > 8 }
     }
 
     // Lightweight key capturing the frame and display properties that affect PixelBufferConfig / CVPixelBuffer attributes.
@@ -885,6 +907,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
         let sar_num: Int32
         let sar_den: Int32
         let format: Int32
+        let cvFormat: UInt32
         let colorTrc: AVColorTransferCharacteristic
         let colorPrimaries: AVColorPrimaries
         let colorspace: AVColorSpace
@@ -900,6 +923,15 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             self.sar_num = frame.pointee.sample_aspect_ratio.num
             self.sar_den = frame.pointee.sample_aspect_ratio.den
             self.format = frame.pointee.format
+            if frame.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue,
+                let opaque = frame.pointee.data.3
+            {
+                // CVPixelBuffer values *should* be the same as the AVFrame. If they're different conversion will likely fail later.
+                let pixelBuffer = Unmanaged<CVPixelBuffer>.fromOpaque(UnsafeRawPointer(opaque)).takeUnretainedValue()
+                self.cvFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+            } else {
+                self.cvFormat = 0
+            }
             self.colorTrc = frame.pointee.color_trc
             self.colorPrimaries = frame.pointee.color_primaries
             self.colorspace = frame.pointee.colorspace
@@ -929,6 +961,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             self.sar_num = dec_ctx.pointee.sample_aspect_ratio.num
             self.sar_den = dec_ctx.pointee.sample_aspect_ratio.den
             self.format = dec_ctx.pointee.pix_fmt.rawValue
+            self.cvFormat = 0
             self.colorTrc = dec_ctx.pointee.color_trc
             self.colorPrimaries = dec_ctx.pointee.color_primaries
             self.colorspace = dec_ctx.pointee.colorspace
@@ -975,7 +1008,8 @@ class VideoDecoder: NSObject, MEVideoDecoder {
         let height = Int(pixelBufferKey.height)
 
         let config =
-            hdrPixelBufferConfig()
+            vtPixelBufferConfig()
+            ?? hdrPixelBufferConfig()
             ?? {  // SDR path
                 // Adjust destination width for anamorphic so vImage/zscale will scale into the CVPixelBuffer.
                 if pixelBufferKey.sar_num != 0 && (pixelBufferKey.sar_num != 1 || pixelBufferKey.sar_den != 1) {
@@ -1002,6 +1036,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
                             kCVImageBufferYCbCrMatrixKey as String: kCVImageBufferYCbCrMatrix_ITU_R_709_2,
                         ],
                     ],
+                    isVideoToolbox: false,
                     bitDepth: 8,
                     uvShiftX: 0,
                     uvShiftY: 0
