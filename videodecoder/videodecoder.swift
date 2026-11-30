@@ -119,6 +119,11 @@ class VideoDecoder: NSObject, MEVideoDecoder {
     var baselineTime = DispatchTime(uptimeNanoseconds: 0)
     var lastPacketTime = DispatchTime.now()  // timestamp of last call to decodeFrame
 
+    // Metrics
+    var nFrames = 0
+    var totalDecodeNs: UInt64 = 0
+    var maxOneDecodeNs: UInt64 = 0
+
     // MARK: - init: parse CMVideoFormatDescription
 
     init(
@@ -421,6 +426,14 @@ class VideoDecoder: NSObject, MEVideoDecoder {
     }
 
     deinit {
+        if nFrames > 0 && totalDecodeNs > 0 {
+            let avgMs = Double(totalDecodeNs / UInt64((nFrames * 1_000))) / 1000.0
+            let maxMs = Double(maxOneDecodeNs / 1_000) / 1000.0
+            let fps = UInt64(self.nFrames) * 1_000_000_000 / totalDecodeNs
+            logger.log(
+                "VideoDecoder: Decoded \(self.nFrames) frames, \(fps)fps, max=\(maxMs, format: .fixed(precision: 3))ms avg=\(avgMs, format: .fixed(precision: 3))ms"
+            )
+        }
         if dec_ctx != nil { avcodec_free_context(&dec_ctx) }
         if sws_ctx != nil { sws_freeContext(sws_ctx) }
         if sink_ctx != nil { avfilter_free(sink_ctx) }
@@ -514,7 +527,9 @@ class VideoDecoder: NSObject, MEVideoDecoder {
                 let timer = DispatchSource.makeTimerSource(queue: decoderQueue)  // have to re-create since we can't re-use after .cancel
                 timer.setEventHandler(handler: { [weak self] in
                     guard let self else { return }
-                    if TRACE_VIDEODECODER { logger.debug("VideoDecoder draining \(inFlight.count) frames: \(inFlight.keys)") }
+                    if TRACE_VIDEODECODER {
+                        logger.debug("VideoDecoder draining \(inFlight.count) frames: \(inFlight.keys, privacy: .public)")
+                    }
                     while let req = self.inFlight.popFirst() { req.value(nil, .frameDropped, nil) }
                 })
                 let durationMS = Int(sampleBuffer.duration.seconds * 1000.0)
@@ -537,6 +552,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
         sampleBuffer: CMSampleBuffer,
         options: MEDecodeFrameOptions,
     ) {
+        let startTimeNs = DispatchTime.now().uptimeNanoseconds  // for metrics
         assert(inFlight[sampleBuffer.presentationTimeStamp.value] != nil, "VideoDecoder decodeFrame: Overrun")
         guard let blockBuffer = sampleBuffer.dataBuffer, blockBuffer.isEmpty == false, blockBuffer.isContiguous else {
             logger.error(
@@ -666,6 +682,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
                     }
                     return
                 }
+                nFrames += 1  // Count B frames but not the above special cases
                 break
             }
             guard ret == 0 else {
@@ -705,6 +722,10 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             }
             av_frame_free(&frame)
         }
+        // metrics
+        let elapsed = DispatchTime.now().uptimeNanoseconds - startTimeNs
+        if elapsed > maxOneDecodeNs { maxOneDecodeNs = elapsed }
+        totalDecodeNs += elapsed
     }
 
     // MARK: - Frame conversion
