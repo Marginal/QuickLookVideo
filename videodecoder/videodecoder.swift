@@ -674,7 +674,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
                         if pixelBufferKey == nil {
                             // We've never seen an output frame.
                             pixelBufferKey = PixelBufferCacheKey(dec_ctx: dec_ctx!)  // best effort, may be updated later on a real frame
-                            pixelBufferConfig = makePixelBufferConfig()
+                            pixelBufferConfig = PixelBufferConfig(pixelBufferKey: pixelBufferKey!)
                             manager.pixelBufferAttributes = pixelBufferConfig!.pixelBufferAttributes
                         }
                         let pixelBuffer = try manager.makePixelBuffer()
@@ -741,9 +741,6 @@ class VideoDecoder: NSObject, MEVideoDecoder {
     // MARK: - Frame conversion
 
     private func convertFrame(_ frame: inout UnsafeMutablePointer<AVFrame>) throws -> CVPixelBuffer {
-        // Fix up color info on the decoded frame
-        VideoDecoder.fixupColors(frame: frame)
-
         let dts = frame.pointee.pkt_dts
         let pts = frame.pointee.pts
         var pixelBuffer: CVPixelBuffer
@@ -752,7 +749,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             let newKey = PixelBufferCacheKey(frame: frame)
             if newKey != pixelBufferKey {
                 pixelBufferKey = newKey
-                pixelBufferConfig = makePixelBufferConfig()
+                pixelBufferConfig = PixelBufferConfig(pixelBufferKey: pixelBufferKey!)
                 manager.pixelBufferAttributes = pixelBufferConfig!.pixelBufferAttributes
             }
             pixelBuffer = try manager.makePixelBuffer()
@@ -820,229 +817,6 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             throw error!
         }
         return pixelBuffer
-    }
-
-    // Infer color info from the decoded frame. Make educated guesses for unspecified values.
-    // Mutates the frame's color_primaries, color_trc and colorspace fields in place.
-    class func fixupColors(frame: UnsafeMutablePointer<AVFrame>) {
-
-        // RGB space. Set color info in case we somehow end up on the zscale path.
-        if frame.pointee.colorspace == AVCOL_SPC_RGB {
-            frame.pointee.color_range = AVCOL_RANGE_JPEG
-            frame.pointee.color_primaries = AVCOL_PRI_BT709
-            frame.pointee.color_trc = AVCOL_TRC_IEC61966_2_1
-            return
-        }
-
-        // Let presence of SMPTE 2086:2014 side data override anything else in the AVFrame
-        if av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA) != nil
-            || av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL) != nil
-            || av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA) != nil
-        {
-            frame.pointee.color_primaries = AVCOL_PRI_BT2020
-            frame.pointee.color_trc = AVCOL_TRC_SMPTE2084
-            frame.pointee.colorspace = AVCOL_SPC_BT2020_NCL
-            return
-        }
-
-        // If all fields are specified then assume they're correct
-        if frame.pointee.color_primaries != AVCOL_PRI_UNSPECIFIED
-            && frame.pointee.color_trc != AVCOL_TRC_UNSPECIFIED
-            && frame.pointee.colorspace != AVCOL_SPC_UNSPECIFIED
-        {
-            return
-        }
-
-        // Explicit PQ or HLG
-        if frame.pointee.color_trc == AVCOL_TRC_SMPTE2084 || frame.pointee.color_trc == AVCOL_TRC_ARIB_STD_B67 {
-            if frame.pointee.color_primaries == AVCOL_PRI_UNSPECIFIED { frame.pointee.color_primaries = AVCOL_PRI_BT2020 }
-            if frame.pointee.colorspace == AVCOL_SPC_UNSPECIFIED { frame.pointee.colorspace = AVCOL_SPC_BT2020_NCL }
-            return
-        }
-
-        // >8‑bit *with BT.2020 primaries* is probably HDR10, or HDR with a custom transfer function (F-Log, L-Log etc) which CoreVideo doesn't natively support.
-        let pixDesc = av_pix_fmt_desc_get(AVPixelFormat(frame.pointee.format)).pointee
-        let bitDepth = pixDesc.comp.0.depth  // not always accurate but works for supported formats
-        if bitDepth > 8 && frame.pointee.color_primaries == AVCOL_PRI_BT2020 {
-            frame.pointee.color_primaries = AVCOL_PRI_BT2020
-            frame.pointee.color_trc = AVCOL_TRC_SMPTE2084
-            frame.pointee.colorspace = AVCOL_SPC_BT2020_NCL
-            return
-        }
-
-        // SDR. Assume values based on input format and whether HD or SD
-        // Follow mpv heursitics https://wiki.x266.mov/docs/colorimetry/primaries
-        if frame.pointee.width >= 1280 || frame.pointee.height > 576 || frame.pointee.format != AV_PIX_FMT_YUV420P.rawValue {
-            if frame.pointee.color_primaries == AVCOL_PRI_UNSPECIFIED { frame.pointee.color_primaries = AVCOL_PRI_BT709 }
-            if frame.pointee.colorspace == AVCOL_SPC_UNSPECIFIED { frame.pointee.colorspace = AVCOL_SPC_BT709 }
-        } else {
-            if frame.pointee.color_primaries == AVCOL_PRI_UNSPECIFIED { frame.pointee.color_primaries = AVCOL_PRI_SMPTE170M }
-            if frame.pointee.colorspace == AVCOL_SPC_UNSPECIFIED { frame.pointee.colorspace = AVCOL_SPC_SMPTE170M }
-        }
-        if frame.pointee.color_trc == AVCOL_TRC_UNSPECIFIED {
-            frame.pointee.color_trc = frame.pointee.color_range == AVCOL_RANGE_JPEG ? AVCOL_TRC_IEC61966_2_1 : AVCOL_TRC_BT709
-        }
-    }
-
-    // Cached pixel buffer configuration. Covers both HDR biplanar and SDR BGRA paths.
-    // Includes the fully-built pixelBufferAttributes dictionary for MEVideoDecoderPixelBufferManager.
-    struct PixelBufferConfig {
-        let pixelBufferAttributes: [String: Any]
-        var isHDR: Bool { bitDepth > 8 }
-        let isVideoToolbox: Bool
-        // HDR conversion parameters. n/a for SDR frames.
-        let bitDepth: UInt32
-        let uvShiftX: UInt32  // 0=n/a,444, 1=422,420
-        let uvShiftY: UInt32  // 0=n/a,444,422, 1=420
-    }
-
-    // Lightweight key capturing the frame and display properties that affect PixelBufferConfig / CVPixelBuffer attributes.
-    // The frame's color fields must already be fixed up by fixupColors() before calling this.
-    // Compared each frame to decide whether to rebuild the config or reuse the cached one.
-    // In practice this almost always matches because resolution and color properties are
-    // uniform within a stream, and FFmpeg propagates the same static MDM/CLL metadata onto every frame.
-    struct PixelBufferCacheKey: Equatable {
-        let width: Int32
-        let height: Int32
-        let sar_num: Int32
-        let sar_den: Int32
-        let format: Int32
-        let cvFormat: UInt32
-        let colorTrc: AVColorTransferCharacteristic
-        let colorPrimaries: AVColorPrimaries
-        let colorspace: AVColorSpace
-        let colorRange: AVColorRange
-        let chromaLocation: AVChromaLocation
-        let mdmBytes: Data?  // 88 bytes raw AVMasteringDisplayMetadata, or nil
-        let cllBytes: Data?  // 8 bytes raw AVContentLightMetadata, or nil
-        let aveBytes: Data?  // 24 bytes raw AVAmbientViewingEnvironment, or nil
-
-        init(frame: UnsafePointer<AVFrame>) {
-            self.width = frame.pointee.width
-            self.height = frame.pointee.height
-            self.sar_num = frame.pointee.sample_aspect_ratio.num
-            self.sar_den = frame.pointee.sample_aspect_ratio.den
-            self.format = frame.pointee.format
-            if frame.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue,
-                let opaque = frame.pointee.data.3
-            {
-                // CVPixelBuffer values *should* be the same as the AVFrame. If they're different conversion will likely fail later.
-                let pixelBuffer = Unmanaged<CVPixelBuffer>.fromOpaque(UnsafeRawPointer(opaque)).takeUnretainedValue()
-                self.cvFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
-            } else {
-                self.cvFormat = 0
-            }
-            self.colorTrc = frame.pointee.color_trc
-            self.colorPrimaries = frame.pointee.color_primaries
-            self.colorspace = frame.pointee.colorspace
-            self.colorRange = frame.pointee.color_range
-            self.chromaLocation = frame.pointee.chroma_location
-            if let sd = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA) {
-                self.mdmBytes = Data(bytes: sd.pointee.data, count: Int(sd.pointee.size))
-            } else {
-                self.mdmBytes = nil
-            }
-            if let sd = av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL) {
-                self.cllBytes = Data(bytes: sd.pointee.data, count: Int(sd.pointee.size))
-            } else {
-                self.cllBytes = nil
-            }
-            if let sd = av_frame_get_side_data(frame, AV_FRAME_DATA_AMBIENT_VIEWING_ENVIRONMENT) {
-                self.aveBytes = Data(bytes: sd.pointee.data, count: Int(sd.pointee.size))
-            } else {
-                self.aveBytes = nil
-            }
-        }
-
-        // Fallback version from the AVCodecContext for when we need a pixel buffer but we have not yet seen a valid frame
-        init(dec_ctx: UnsafePointer<AVCodecContext>) {
-            self.width = dec_ctx.pointee.width
-            self.height = dec_ctx.pointee.height
-            self.sar_num = dec_ctx.pointee.sample_aspect_ratio.num
-            self.sar_den = dec_ctx.pointee.sample_aspect_ratio.den
-            self.format = dec_ctx.pointee.pix_fmt.rawValue
-            self.cvFormat = 0
-            self.colorTrc = dec_ctx.pointee.color_trc
-            self.colorPrimaries = dec_ctx.pointee.color_primaries
-            self.colorspace = dec_ctx.pointee.colorspace
-            self.colorRange = dec_ctx.pointee.color_range
-            self.chromaLocation = dec_ctx.pointee.chroma_sample_location
-            if let sd = av_packet_side_data_get(
-                dec_ctx.pointee.coded_side_data,
-                dec_ctx.pointee.nb_coded_side_data,
-                AV_PKT_DATA_MASTERING_DISPLAY_METADATA
-            ) {
-                self.mdmBytes = Data(bytes: sd.pointee.data, count: Int(sd.pointee.size))
-            } else {
-                self.mdmBytes = nil
-            }
-            if let sd = av_packet_side_data_get(
-                dec_ctx.pointee.coded_side_data,
-                dec_ctx.pointee.nb_coded_side_data,
-                AV_PKT_DATA_CONTENT_LIGHT_LEVEL
-            ) {
-                self.cllBytes = Data(bytes: sd.pointee.data, count: Int(sd.pointee.size))
-            } else {
-                self.cllBytes = nil
-            }
-            if let sd = av_packet_side_data_get(
-                dec_ctx.pointee.coded_side_data,
-                dec_ctx.pointee.nb_coded_side_data,
-                AV_PKT_DATA_AMBIENT_VIEWING_ENVIRONMENT
-            ) {
-                self.aveBytes = Data(bytes: sd.pointee.data, count: Int(sd.pointee.size))
-            } else {
-                self.aveBytes = nil
-            }
-        }
-
-    }
-
-    // Build PixelBufferConfig from the PixelBufferCacheKey.
-    // Handles both HDR biplanar and SDR BGRA paths.
-    // The returned config includes the fully-built pixelBufferAttributes dictionary
-    // suitable for assigning directly to MEVideoDecoderPixelBufferManager.
-    func makePixelBufferConfig() -> PixelBufferConfig {
-        let pixelBufferKey = pixelBufferKey!
-        var width = Int(pixelBufferKey.width)
-        let height = Int(pixelBufferKey.height)
-
-        let config =
-            vtPixelBufferConfig()
-            ?? hdrPixelBufferConfig()
-            ?? {  // SDR path
-                // Adjust destination width for anamorphic so vImage/zscale will scale into the CVPixelBuffer.
-                if pixelBufferKey.sar_num != 0 && (pixelBufferKey.sar_num != 1 || pixelBufferKey.sar_den != 1) {
-                    width = Int(
-                        av_rescale_rnd(
-                            Int64(width),
-                            Int64(pixelBufferKey.sar_num),
-                            Int64(pixelBufferKey.sar_den),
-                            AV_ROUND_NEAR_INF
-                        )
-                    )
-                }
-                return PixelBufferConfig(
-                    pixelBufferAttributes: [
-                        kCVPixelBufferWidthKey as String: width as CFNumber,
-                        kCVPixelBufferHeightKey as String: height as CFNumber,
-                        kCVPixelBufferBytesPerRowAlignmentKey as String: 64 as CFNumber,
-                        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                        kCVPixelBufferIOSurfacePropertiesKey as String: [:] as CFDictionary,
-                        kCVPixelBufferMetalCompatibilityKey as String: kCFBooleanTrue as CFBoolean,
-                        kCVBufferPropagatedAttachmentsKey as String: [
-                            kCVImageBufferColorPrimariesKey as String: kCVImageBufferColorPrimaries_ITU_R_709_2,
-                            kCVImageBufferTransferFunctionKey as String: kCVImageBufferTransferFunction_sRGB,
-                            kCVImageBufferYCbCrMatrixKey as String: kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-                        ],
-                    ],
-                    isVideoToolbox: false,
-                    bitDepth: 8,
-                    uvShiftX: 0,
-                    uvShiftY: 0
-                )
-            }()
-        return config
     }
 }
 

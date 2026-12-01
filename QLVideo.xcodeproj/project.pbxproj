@@ -40,6 +40,7 @@
 		AB3AD4E02FEEADDC0016453D /* test-vp8-vorbis-webvtt.qlvideo in Resources */ = {isa = PBXBuildFile; fileRef = AB3AD4DF2FEEADDC0016453D /* test-vp8-vorbis-webvtt.qlvideo */; };
 		AB3AD4E22FEEBF380016453D /* MediaExtensionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB3AD4E12FEEBF2B0016453D /* MediaExtensionsView.swift */; };
 		AB414A7330BDD9E300353579 /* videodecoder-vt.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB414A7230BDD9DA00353579 /* videodecoder-vt.swift */; };
+		AB414A7530BEF59B00353579 /* pixelbufferconfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB414A7430BEF59500353579 /* pixelbufferconfig.swift */; };
 		AB49FBA22923B5DD00B126C0 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB49FB952923B5BB00B126C0 /* AppDelegate.swift */; };
 		AB49FBB92923CF1C00B126C0 /* QLVideo Metadata.mdimporter in Embed mdimporter */ = {isa = PBXBuildFile; fileRef = AB9FB56D1965DD7200D39647 /* QLVideo Metadata.mdimporter */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		AB5CF124304723C900DA6A16 /* averror.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB5CF110304723C900DA6A16 /* averror.swift */; };
@@ -335,6 +336,7 @@
 		AB3AD4DF2FEEADDC0016453D /* test-vp8-vorbis-webvtt.qlvideo */ = {isa = PBXFileReference; lastKnownFileType = file; path = "test-vp8-vorbis-webvtt.qlvideo"; sourceTree = "<group>"; };
 		AB3AD4E12FEEBF2B0016453D /* MediaExtensionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaExtensionsView.swift; sourceTree = "<group>"; };
 		AB414A7230BDD9DA00353579 /* videodecoder-vt.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "videodecoder-vt.swift"; sourceTree = "<group>"; };
+		AB414A7430BEF59500353579 /* pixelbufferconfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = pixelbufferconfig.swift; sourceTree = "<group>"; };
 		AB49FB6F2922769F00B126C0 /* QuickLook Video.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "QuickLook Video.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AB49FB7A292276A100B126C0 /* QuickLookVideo.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = QuickLookVideo.entitlements; sourceTree = "<group>"; };
 		AB49FB952923B5BB00B126C0 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
@@ -615,6 +617,7 @@
 				AB5CF13C304723D000DA6A16 /* hdr_interleave.h */,
 				AB5CF13D304723D000DA6A16 /* hdr_interleave.c */,
 				AB5CF13E304723D000DA6A16 /* Info.plist */,
+				AB414A7430BEF59500353579 /* pixelbufferconfig.swift */,
 				AB5CF140304723D000DA6A16 /* videodecoder.entitlements */,
 				AB5CF141304723D000DA6A16 /* videodecoder.swift */,
 				AB5CF143304723D000DA6A16 /* videodecoder-bridge.h */,
@@ -1183,6 +1186,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AB414A7530BEF59B00353579 /* pixelbufferconfig.swift in Sources */,
 				AB5CF136304723C900DA6A16 /* averror.swift in Sources */,
 				AB5CF14A304723D000DA6A16 /* callbacks.m in Sources */,
 				AB5CF14B304723D000DA6A16 /* hdr_interleave.c in Sources */,
