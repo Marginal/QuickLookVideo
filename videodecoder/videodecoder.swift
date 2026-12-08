@@ -110,8 +110,26 @@ class VideoDecoder: NSObject, MEVideoDecoder {
     var sink_ctx: UnsafeMutablePointer<AVFilterContext>? = nil
 
     // For managing pending requests
-    private let decoderQueue = DispatchQueue(label: "uk.org.marginal.qlvideo.videodecoder", qos: .userInitiated)
     var inFlight: [Int64: @Sendable (CVImageBuffer?, MEDecodeFrameStatus, (any Error)?) -> Void] = [:]  // output completionHandlers ordered by PTS
+
+    // Protect state that can be accessed off-queue, i.e. in watchdog timer or VTDecompressionSessionDecodeFrame callbacks
+    // Primarily inFlight, but on VT path also vtPixelBufferAttributes
+    private let stateLock = NSLock()
+
+    @inline(__always)
+    func withStateLock(_ body: () -> Void) {
+        stateLock.lock()
+        body()
+        stateLock.unlock()
+    }
+
+    @inline(__always)
+    func inFlightRemove(_ key: Int64) -> (@Sendable (CVImageBuffer?, MEDecodeFrameStatus, (any Error)?) -> Void)? {
+        stateLock.lock()
+        let value = inFlight.removeValue(forKey: key)
+        stateLock.unlock()
+        return value
+    }
 
     // For draining inFlight packets
     var watchdog: DispatchSourceTimer?
@@ -460,6 +478,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
     // - After the first sampleBuffer, AVFoundation will call decodeFrame with samples/packets in decodeTimeStamp order, and in
     //   one of two modes:- Either a batch of ~850ms worth of packets, or one packet at a time. AVFoundation may start in one
     //   mode and switch to the other. Trying to be power efficient?
+    // - Calls to decodeFrame are serialised on VTRemoteDecoderInstanceXPC's "vtdecoder-async-handler-queue-NNN".
     // - Before issuing a seek AVFoundation will pause sending sampleBuffers until all outstanding requests are completed
     //   (i.e. inFlight must be drained).
     // - The first sampleBuffer after a seek will be marked with kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding and
@@ -500,75 +519,81 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             "Mismatched timescales dts:\(sampleBuffer.decodeTimeStamp) duration:\(sampleBuffer.duration)"
         )
 
-        // Input samples/packets are already serialised on VTRemoteDecoderInstanceXPC's "vtdecoder-async-handler-queue-NNN",
-        // but since we don't have a reference to that queue we use our own DispatchQueue to handle serialisation between
-        // calls to decodeFrame and watchdog timeouts
-        decoderQueue.async { [weak self] in
-            guard let self else { return completionHandler(nil, .frameDropped, MEError(.internalFailure)) }
+        // Cancel any pending watchdog
+        watchdog?.cancel()
+        watchdog = nil
 
-            // Cancel any pending watchdog
-            watchdog?.cancel()
-            watchdog = nil
+        // Discontinuous seek
+        if sampleBuffer.attachments[.resetDecoderBeforeDecoding]?.value as? Bool ?? false
+            || baselineTime == DispatchTime(uptimeNanoseconds: 0)  // decoder (re)initted without a Reset
+        {
+            // Rebase watchdog
+            baselineTime = DispatchTime.now()
+            baselineDTS = sampleBuffer.decodeTimeStamp
 
-            // Discontinuous seek
-            if sampleBuffer.attachments[.resetDecoderBeforeDecoding]?.value as? Bool ?? false
-                || baselineTime == DispatchTime(uptimeNanoseconds: 0)  // decoder (re)initted without a Reset
-            {
-                // Rebase watchdog
-                baselineTime = DispatchTime.now()
-                baselineDTS = sampleBuffer.decodeTimeStamp
-
-                // Cancel everything
+            // Cancel everything
+            withStateLock {
                 assert(inFlight.count == 0, "Discontinuous seek with pending requests inFlight=\(self.inFlight.count)")
                 while let req = self.inFlight.popFirst() { req.value(nil, .frameDropped, MEError(.parsingFailure)) }
+            }
+            if let vtDecompressionSession {
+                VTDecompressionSessionWaitForAsynchronousFrames(vtDecompressionSession)
+            } else {
                 avcodec_flush_buffers(dec_ctx)  // Flush codec
             }
+        }
 
-            // Queue completionHandler for this item
+        // Queue completionHandler for this item
+        withStateLock {
             inFlight[sampleBuffer.presentationTimeStamp.value] = completionHandler
+        }
 
-            // Decode
+        // Decode
+        if vtDecompressionSession != nil {
+            decodeVt(sampleBuffer: sampleBuffer, options: options)
+        } else {
             decodeOne(sampleBuffer: sampleBuffer, options: options)
+        }
 
-            // Ensure that the decode pipeline is drained if it becomes stalled pending a seek
-            if sampleBuffer.attachments[.drainAfterDecoding]?.value as? Bool ?? false {  // Sadly this is never set in practice
+        // Ensure that the decode pipeline is drained if it becomes stalled pending a seek
+        if sampleBuffer.attachments[.drainAfterDecoding]?.value as? Bool ?? false {  // Sadly this is never set in practice
+            withStateLock {
                 while let req = self.inFlight.popFirst() { req.value(nil, .frameDropped, nil) }
-            } else if inFlight.count > 0 {
-                let timer = DispatchSource.makeTimerSource(queue: decoderQueue)  // have to re-create since we can't re-use after .cancel
-                timer.setEventHandler(handler: { [weak self] in
-                    guard let self else { return }
-                    if TRACE_VIDEODECODER {
-                        logger.debug("VideoDecoder draining \(inFlight.count) frames: \(inFlight.keys, privacy: .public)")
-                    }
-                    while let req = self.inFlight.popFirst() { req.value(nil, .frameDropped, nil) }
-                })
-                let durationMS = Int(sampleBuffer.duration.seconds * 1000.0)
-                let offsetMS: Int = Int(CMTimeSubtract(sampleBuffer.decodeTimeStamp, baselineDTS).seconds * 1000.0)
-                let expected = max(
-                    DispatchTime.now(),  // Don't set in the past if decode is not keeping up
-                    baselineTime.advanced(by: .milliseconds(offsetMS))
-                )
-                timer.schedule(deadline: expected.advanced(by: .milliseconds(5 * durationMS)), leeway: .milliseconds(durationMS))
-                timer.resume()
-                watchdog = timer
             }
+        } else if inFlight.count > 0 {
+            let timer = DispatchSource.makeTimerSource()  // have to re-create since we can't re-use after .cancel
+            timer.setEventHandler(handler: { [weak self] in
+                guard let self else { return }
+                if TRACE_VIDEODECODER {
+                    logger.debug("VideoDecoder draining \(inFlight.count) frames: \(inFlight.keys, privacy: .public)")
+                }
+                withStateLock {
+                    while let req = self.inFlight.popFirst() { req.value(nil, .frameDropped, nil) }
+                }
+            })
+            let durationMS = Int(sampleBuffer.duration.seconds * 1000.0)
+            let offsetMS: Int = Int(CMTimeSubtract(sampleBuffer.decodeTimeStamp, baselineDTS).seconds * 1000.0)
+            let expected = max(
+                DispatchTime.now(),  // Don't set in the past if decode is not keeping up
+                baselineTime.advanced(by: .milliseconds(offsetMS))
+            )
+            timer.schedule(deadline: expected.advanced(by: .milliseconds(5 * durationMS)), leeway: .milliseconds(durationMS))
+            timer.resume()
+            watchdog = timer
         }
 
     }
 
     // MARK: - Decode one packet
 
-    private func decodeOne(
-        sampleBuffer: CMSampleBuffer,
-        options: MEDecodeFrameOptions,
-    ) {
+    private func decodeOne(sampleBuffer: CMSampleBuffer, options: MEDecodeFrameOptions) {
         let startTimeNs = DispatchTime.now().uptimeNanoseconds  // for metrics
         assert(inFlight[sampleBuffer.presentationTimeStamp.value] != nil, "VideoDecoder decodeFrame: Overrun")
         guard let blockBuffer = sampleBuffer.dataBuffer, blockBuffer.isEmpty == false, blockBuffer.isContiguous else {
             logger.error(
                 "VideoDecoder at dts:\(sampleBuffer.decodeTimeStamp, privacy: .public) pts:\(sampleBuffer.presentationTimeStamp, privacy: .public) dur:\(sampleBuffer.duration, privacy: .public) decodeFrame: Supplied sample data is not contiguous"
             )
-            let completionHandler = inFlight.removeValue(forKey: sampleBuffer.presentationTimeStamp.value)!
+            let completionHandler = inFlightRemove(sampleBuffer.presentationTimeStamp.value)!
             return completionHandler(nil, .frameDropped, MEError(.invalidParameter))
         }
         var totalLength: Int = 0
@@ -584,7 +609,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             logger.error(
                 "VideoDecoder at dts:\(sampleBuffer.decodeTimeStamp, privacy: .public) pts:\(sampleBuffer.presentationTimeStamp, privacy: .public) dur:\(sampleBuffer.duration, privacy: .public) decodeFrame: Failed to get sample data:  \(status)"
             )
-            let completionHandler = inFlight.removeValue(forKey: sampleBuffer.presentationTimeStamp.value)!
+            let completionHandler = inFlightRemove(sampleBuffer.presentationTimeStamp.value)!
             return completionHandler(nil, .frameDropped, MEError(.invalidParameter))
         }
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as NSArray?
@@ -594,7 +619,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
 
         var pkt = av_packet_alloc()
         guard pkt != nil else {
-            let completionHandler = inFlight.removeValue(forKey: sampleBuffer.presentationTimeStamp.value)!
+            let completionHandler = inFlightRemove(sampleBuffer.presentationTimeStamp.value)!
             return completionHandler(nil, .frameDropped, MEError(.allocationFailure))
         }
         pkt!.pointee.data = UnsafeMutableRawPointer(data!).assumingMemoryBound(to: UInt8.self)
@@ -642,7 +667,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             logger.error(
                 "VideoDecoder decodeFrame at dts:\(sampleBuffer.decodeTimeStamp, privacy: .public) pts:\(sampleBuffer.presentationTimeStamp, privacy: .public): \(error.errorDescription, privacy: .public)"
             )
-            let completionHandler = inFlight.removeValue(forKey: sampleBuffer.presentationTimeStamp.value)!
+            let completionHandler = inFlightRemove(sampleBuffer.presentationTimeStamp.value)!
             return completionHandler(nil, .frameDropped, options.doNotOutputFrame ? nil : MEError(.parsingFailure))
         }
 
@@ -660,11 +685,11 @@ class VideoDecoder: NSObject, MEVideoDecoder {
                             "VideoDecoder decodeFrame -> dts:\(sampleBuffer.decodeTimeStamp.value, privacy: .public) pts:\(sampleBuffer.presentationTimeStamp.value, privacy: .public) discarded"
                         )
                     }
-                    let completionHandler = inFlight.removeValue(forKey: sampleBuffer.presentationTimeStamp.value)!
+                    let completionHandler = inFlightRemove(sampleBuffer.presentationTimeStamp.value)!
                     return completionHandler(nil, .frameDropped, nil)
                 } else if displayNextFrame {
                     // AVFoundation won't send any more input until the first non-discarded sampleBuffer after a seek produces output. So we have to return something.
-                    let completionHandler = inFlight.removeValue(forKey: sampleBuffer.presentationTimeStamp.value)!
+                    let completionHandler = inFlightRemove(sampleBuffer.presentationTimeStamp.value)!
                     do {
                         if TRACE_VIDEODECODER {
                             logger.debug(
@@ -709,8 +734,8 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             displayNextFrame = false
 
             // Complete this frame using the target PTS. best_effort_timestamp is more reliable than pts for older formats e.g. SVQ3 & XVID
-            guard let completionHandler = inFlight.removeValue(forKey: frame!.pointee.best_effort_timestamp) else {
-                // We don't expect to recieve a frame for which we haven't previously seen exacty one packet with matching PTS
+            guard let completionHandler = inFlightRemove(frame!.pointee.best_effort_timestamp) else {
+                // We don't expect to receive a frame for which we haven't previously seen exactly one packet with matching PTS
                 logger.warning(
                     "VideoDecoder decodeFrame -> dts:\(frame!.pointee.pkt_dts) pts:\(frame!.pointee.pts) best:\(frame!.pointee.best_effort_timestamp) dropped"
                 )
