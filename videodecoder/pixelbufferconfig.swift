@@ -26,7 +26,6 @@ struct PixelBufferCacheKey: Equatable {
     let sar_num: Int32
     let sar_den: Int32
     let format: Int32
-    let cvFormat: UInt32
     let colorTrc: AVColorTransferCharacteristic
     let colorPrimaries: AVColorPrimaries
     let colorspace: AVColorSpace
@@ -46,15 +45,6 @@ struct PixelBufferCacheKey: Equatable {
         self.sar_num = frame.pointee.sample_aspect_ratio.num
         self.sar_den = frame.pointee.sample_aspect_ratio.den
         self.format = frame.pointee.format
-        if frame.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue,
-            let opaque = frame.pointee.data.3
-        {
-            // CVPixelBuffer values *should* be the same as the AVFrame. If they're different conversion will likely fail later.
-            let pixelBuffer = Unmanaged<CVPixelBuffer>.fromOpaque(UnsafeRawPointer(opaque)).takeUnretainedValue()
-            self.cvFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        } else {
-            self.cvFormat = 0
-        }
         self.colorTrc = frame.pointee.color_trc
         self.colorPrimaries = frame.pointee.color_primaries
         self.colorspace = frame.pointee.colorspace
@@ -84,7 +74,6 @@ struct PixelBufferCacheKey: Equatable {
         self.sar_num = dec_ctx.pointee.sample_aspect_ratio.num
         self.sar_den = dec_ctx.pointee.sample_aspect_ratio.den
         self.format = dec_ctx.pointee.sw_pix_fmt.rawValue  // .format may be AV_PIX_FMT_VIDEOTOOLBOX
-        self.cvFormat = 0
         self.colorTrc = dec_ctx.pointee.color_trc
         self.colorPrimaries = dec_ctx.pointee.color_primaries
         self.colorspace = dec_ctx.pointee.colorspace
@@ -189,9 +178,8 @@ struct PixelBufferCacheKey: Equatable {
 struct PixelBufferConfig {
 
     let pixelBufferAttributes: [String: Any]
-    let bitDepth: Int32  // -1 for VideoToolbox, 8 for SDR, >8 for HDR
+    let bitDepth: Int32  // 8 for SDR, >8 for HDR
     var isHDR: Bool { bitDepth > 8 }
-    var isVideoToolbox: Bool { bitDepth == -1 }
     // HDR conversion parameters. n/a for VideoToolbox / SDR frames.
     let uvShiftX: Int  // 0=n/a,444, 1=422,420
     let uvShiftY: Int  // 0=n/a,444,422, 1=420
@@ -207,15 +195,7 @@ struct PixelBufferConfig {
         var attachments: [String: Any] = [:]  // Build propagated attachments from the frame's color properties
         let pixelFormat: OSType
 
-        if pixelBufferKey.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue {
-            // VideoToolbox copy
-            pixelFormat = pixelBufferKey.cvFormat
-            bitDepth = -1
-            uvShiftX = 0
-            uvShiftY = 0
-            logger.log("VideoDecoder using VideoToolbox for format conversion")
-
-        } else if VideoDecoder.hdrFormats.contains(pixelBufferKey.format),
+        if VideoDecoder.hdrFormats.contains(pixelBufferKey.format),
             let descPtr = av_pix_fmt_desc_get(AVPixelFormat(pixelBufferKey.format))
         {
             // HDR interleaving to biplanar
@@ -246,30 +226,7 @@ struct PixelBufferConfig {
                     pixelBufferKey.colorRange == AVCOL_RANGE_JPEG
                     ? kCVPixelFormatType_444YpCbCr10BiPlanarFullRange : kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
             }
-            logger.log("VideoDecoder using biplanar interleaving for format conversion")
 
-        } else {
-            // SDR vImage/sws_scale/zscale
-            pixelFormat = kCVPixelFormatType_32BGRA
-            bitDepth = 8
-            uvShiftX = 0
-            uvShiftY = 0
-        }
-
-        if pixelFormat == kCVPixelFormatType_32BGRA {
-            // SDR vImage/sws_scale/zscale conversion to RGB
-            attachments[kCVImageBufferColorPrimariesKey as String] = kCVImageBufferColorPrimaries_ITU_R_709_2
-            attachments[kCVImageBufferTransferFunctionKey as String] = kCVImageBufferTransferFunction_sRGB
-            attachments[kCVImageBufferYCbCrMatrixKey as String] = kCVImageBufferYCbCrMatrix_ITU_R_709_2
-
-            // Adjust destination width for anamorphic so vImage/sws_scale/zscale will scale into the CVPixelBuffer.
-            if pixelBufferKey.sar_num != 0 && (pixelBufferKey.sar_num != 1 || pixelBufferKey.sar_den != 1) {
-                width = Int(
-                    av_rescale_rnd(Int64(width), Int64(pixelBufferKey.sar_num), Int64(pixelBufferKey.sar_den), AV_ROUND_NEAR_INF)
-                )
-            }
-        } else {
-            // HDR or VideoToolbox
             if let colorPrimaries = FFmpegToCM.primaries[pixelBufferKey.colorPrimaries] {
                 attachments[kCVImageBufferColorPrimariesKey as String] = colorPrimaries
             }
@@ -319,6 +276,25 @@ struct PixelBufferConfig {
                         attachments[kCVImageBufferAmbientViewingEnvironmentKey as String] = bytes
                     }
                 }
+            }
+            logger.log("VideoDecoder using biplanar interleaving for format conversion")
+
+        } else {
+            // SDR vImage/sws_scale/zscale conversion to RGB
+            pixelFormat = kCVPixelFormatType_32BGRA
+            bitDepth = 8
+            uvShiftX = 0
+            uvShiftY = 0
+
+            attachments[kCVImageBufferColorPrimariesKey as String] = kCVImageBufferColorPrimaries_ITU_R_709_2
+            attachments[kCVImageBufferTransferFunctionKey as String] = kCVImageBufferTransferFunction_sRGB
+            attachments[kCVImageBufferYCbCrMatrixKey as String] = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+
+            // Adjust destination width for anamorphic so vImage/sws_scale/zscale will scale into the CVPixelBuffer.
+            if pixelBufferKey.sar_num != 0 && (pixelBufferKey.sar_num != 1 || pixelBufferKey.sar_den != 1) {
+                width = Int(
+                    av_rescale_rnd(Int64(width), Int64(pixelBufferKey.sar_num), Int64(pixelBufferKey.sar_den), AV_ROUND_NEAR_INF)
+                )
             }
         }
 

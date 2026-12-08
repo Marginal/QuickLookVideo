@@ -10,6 +10,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import MediaExtension
+import VideoToolbox
 
 #if DEBUG
     let TRACE_VIDEODECODER: Bool = true
@@ -70,6 +71,26 @@ class VideoDecoder: NSObject, MEVideoDecoder {
         0x6476_6865: AV_CODEC_ID_HEVC,  // 'dvhe' Dolby Vision Profile 5, 7, 8 or 20
     ]
 
+    static let vtSupported: [CMVideoCodecType: CMVideoCodecType] = [
+        kCMVideoCodecType_MPEG1Video: kCMVideoCodecType_MPEG1Video,
+        kCMVideoCodecType_MPEG2Video: kCMVideoCodecType_MPEG2Video,
+        kCMVideoCodecType_H263: kCMVideoCodecType_H263,
+        kCMVideoCodecType_MPEG4Video: kCMVideoCodecType_MPEG4Video,  // 'mp4v'
+        0x4d50_3456: kCMVideoCodecType_MPEG4Video,  // 'MPV4' made up FourCC from videotrackreader
+        kCMVideoCodecType_H264: kCMVideoCodecType_H264,  // 'avc1'
+        0x6176_6333: kCMVideoCodecType_H264,  // 'avc3'
+        0x4832_3634: kCMVideoCodecType_H264,  // 'H264' made up FourCC from videotrackreader
+        kCMVideoCodecType_HEVC: kCMVideoCodecType_HEVC,  // 'hvc1'
+        0x6865_7631: kCMVideoCodecType_HEVC,  // 'hev1'
+        0x4845_5643: kCMVideoCodecType_HEVC,  // 'HEVC' made up FourCC from videotrackreader
+        kCMVideoCodecType_DolbyVisionHEVC: kCMVideoCodecType_DolbyVisionHEVC,  // 'dvh1'
+        0x6476_6865: kCMVideoCodecType_DolbyVisionHEVC,  // 'dvhe'
+        kCMVideoCodecType_VP9: kCMVideoCodecType_VP9,
+        0x5650_3920: kCMVideoCodecType_VP9,  // 'VP9 ' made up FourCC from videotrackreader
+        kCMVideoCodecType_AV1: kCMVideoCodecType_AV1,
+        0x4156_3120: kCMVideoCodecType_AV1,  // 'AV1 ' made up FourCC from videotrackreader
+    ]
+
     let codecType: CMVideoCodecType
     let formatDescription: CMVideoFormatDescription
     let specifications: [String: Any]
@@ -84,6 +105,12 @@ class VideoDecoder: NSObject, MEVideoDecoder {
     }
     var isReadyForMoreMediaData = true  // Let the demuxer queue as much as it likes
 
+    // VideoToolbox
+    var vtDecompressionSession: VTDecompressionSession? = nil
+    var vtCompatibleFormatDescription: CMVideoFormatDescription? = nil
+    var vtPixelBufferAttributes: CFDictionary?
+
+    // FFmpeg
     var params = avcodec_parameters_alloc()!
     var dec_ctx: UnsafeMutablePointer<AVCodecContext>?
 
@@ -341,6 +368,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             params.pointee.width = formatDescription.dimensions.width
             params.pointee.height = formatDescription.dimensions.height
             if let depth = formatDescription.extensions[kCMFormatDescriptionExtension_Depth] as? NSNumber {
+                // https://developer.apple.com/library/archive/qa/qa1183/_index.html
                 params.pointee.bits_per_coded_sample = depth.int32Value
             }
             if let sar = formatDescription.extensions[kCMFormatDescriptionExtension_PixelAspectRatio] as? [CFString: NSNumber],
@@ -383,7 +411,15 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             throw MEError(.unsupportedFeature)
         }
 
-        // Set up decode context
+        // Set up VideoToolbox hardware-accelerated session
+
+        if let session = createVtSession(formatDescription: formatDescription) {
+            vtDecompressionSession = session
+            logger.log("VideoDecoder using VideoToolbox for format conversion")
+            return  // Early exit
+        }
+
+        // Since VideoToolbox not available set up FFmpeg decode context
 
         guard let codec = avcodec_find_decoder(params.pointee.codec_id) else {
             logger.error(
@@ -416,15 +452,6 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             throw MEError(.unsupportedFeature)
         }
 
-        // Use VideoToolbox acceleration if available and supported for this codec
-        ret = av_hwdevice_ctx_create(&dec_ctx!.pointee.hw_device_ctx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nil, nil, 0)
-        if ret < 0 {
-            let error = AVERROR(errorCode: ret)
-            logger.warning("VideoDecoder: VideoToolbox device unavailable (\(error.localizedDescription)")
-        } else {
-            dec_ctx!.pointee.hwaccel_flags |= AV_HWACCEL_FLAG_IGNORE_LEVEL | AV_HWACCEL_FLAG_ALLOW_HIGH_DEPTH
-        }
-
         ret = avcodec_open2(dec_ctx, codec, nil)
         if ret < 0 {
             let error = AVERROR(errorCode: ret)
@@ -454,12 +481,17 @@ class VideoDecoder: NSObject, MEVideoDecoder {
     }
 
     deinit {
-        if nFrames > 0 && totalDecodeNs > 0 {
-            let avgMs = Double(totalDecodeNs / UInt64((nFrames * 1_000))) / 1000.0
-            let maxMs = Double(maxOneDecodeNs / 1_000) / 1000.0
-            let fps = UInt64(self.nFrames) * 1_000_000_000 / totalDecodeNs
+        if let session = vtDecompressionSession {
+            vtDecompressionSession = nil
+            VTDecompressionSessionWaitForAsynchronousFrames(session)
+            VTDecompressionSessionInvalidate(session)
+            // Asynchronous and queuing nature of VT makes calculation of individual frame times impossible
+        } else if nFrames > 0 && totalDecodeNs > 0 {
+            let avgMs = Double(totalDecodeNs) / Double(nFrames * 1_000_000)
+            let maxMs = Double(maxOneDecodeNs) / 1_000_000.0
+            let fps = Double(nFrames) * 1_000_000_000.0 / Double(totalDecodeNs)
             logger.log(
-                "VideoDecoder: Decoded \(self.nFrames) frames, \(fps)fps, max=\(maxMs, format: .fixed(precision: 3))ms avg=\(avgMs, format: .fixed(precision: 3))ms"
+                "VideoDecoder: Decoded \(self.nFrames) frames, \(fps, format: .fixed(precision: 1))fps, max=\(maxMs, format: .fixed(precision: 3))ms avg=\(avgMs, format: .fixed(precision: 3))ms"
             )
         }
         if dec_ctx != nil { avcodec_free_context(&dec_ctx) }
@@ -551,35 +583,37 @@ class VideoDecoder: NSObject, MEVideoDecoder {
         // Decode
         if vtDecompressionSession != nil {
             decodeVt(sampleBuffer: sampleBuffer, options: options)
+            // Asynchronous VT doesn't need a watchdog - it assumes that it has enough frames buffered to be
+            // able to respond to DisplayImmediately by processing already buffered frames
         } else {
             decodeOne(sampleBuffer: sampleBuffer, options: options)
-        }
 
-        // Ensure that the decode pipeline is drained if it becomes stalled pending a seek
-        if sampleBuffer.attachments[.drainAfterDecoding]?.value as? Bool ?? false {  // Sadly this is never set in practice
-            withStateLock {
-                while let req = self.inFlight.popFirst() { req.value(nil, .frameDropped, nil) }
-            }
-        } else if inFlight.count > 0 {
-            let timer = DispatchSource.makeTimerSource()  // have to re-create since we can't re-use after .cancel
-            timer.setEventHandler(handler: { [weak self] in
-                guard let self else { return }
-                if TRACE_VIDEODECODER {
-                    logger.debug("VideoDecoder draining \(inFlight.count) frames: \(inFlight.keys, privacy: .public)")
-                }
+            // Ensure that the decode pipeline is drained if it becomes stalled pending a seek
+            if sampleBuffer.attachments[.drainAfterDecoding]?.value as? Bool ?? false {  // Sadly this is never set in practice
                 withStateLock {
                     while let req = self.inFlight.popFirst() { req.value(nil, .frameDropped, nil) }
                 }
-            })
-            let durationMS = Int(sampleBuffer.duration.seconds * 1000.0)
-            let offsetMS: Int = Int(CMTimeSubtract(sampleBuffer.decodeTimeStamp, baselineDTS).seconds * 1000.0)
-            let expected = max(
-                DispatchTime.now(),  // Don't set in the past if decode is not keeping up
-                baselineTime.advanced(by: .milliseconds(offsetMS))
-            )
-            timer.schedule(deadline: expected.advanced(by: .milliseconds(5 * durationMS)), leeway: .milliseconds(durationMS))
-            timer.resume()
-            watchdog = timer
+            } else if inFlight.count > 0 {
+                let timer = DispatchSource.makeTimerSource()  // have to re-create since we can't re-use after .cancel
+                timer.setEventHandler(handler: { [weak self] in
+                    guard let self else { return }
+                    if TRACE_VIDEODECODER {
+                        logger.debug("VideoDecoder draining \(inFlight.count) frames: \(inFlight.keys, privacy: .public)")
+                    }
+                    withStateLock {
+                        while let req = self.inFlight.popFirst() { req.value(nil, .frameDropped, nil) }
+                    }
+                })
+                let durationMS = Int(sampleBuffer.duration.seconds * 1000.0)
+                let offsetMS: Int = Int(CMTimeSubtract(sampleBuffer.decodeTimeStamp, baselineDTS).seconds * 1000.0)
+                let expected = max(
+                    DispatchTime.now(),  // Don't set in the past if decode is not keeping up
+                    baselineTime.advanced(by: .milliseconds(offsetMS))
+                )
+                timer.schedule(deadline: expected.advanced(by: .milliseconds(5 * durationMS)), leeway: .milliseconds(durationMS))
+                timer.resume()
+                watchdog = timer
+            }
         }
 
     }
@@ -717,7 +751,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
                     }
                     return
                 }
-                nFrames += 1  // Count B frames but not the above special cases
+                nFrames += 1  // Count B frames for metrics but not the above special cases
                 break
             }
             guard ret == 0 else {
@@ -783,17 +817,6 @@ class VideoDecoder: NSObject, MEVideoDecoder {
                 "VideoDecoder at dts:\(dts, privacy: .public) pts:\(pts, privacy: .public) decodeFrame: Failed to obtain a pixel buffer: \(error.localizedDescription, privacy: .public)"
             )
             throw error
-        }
-
-        // VideoToolbox passthrough: copy frame's CVPixelBuffer
-        if pixelBufferConfig!.isVideoToolbox {
-            if let error = vtCopyFrame(frame: frame, pixelBuffer: pixelBuffer) {
-                logger.error(
-                    "VideoDecoder at dts:\(dts, privacy: .public) pts:\(pts, privacy: .public) decodeFrame: VideoToolbox conversion failed: \(error.localizedDescription, privacy: .public)"
-                )
-                throw error
-            }
-            return pixelBuffer
         }
 
         // HDR passthrough: shift and interleave into biplanar pixel buffer
