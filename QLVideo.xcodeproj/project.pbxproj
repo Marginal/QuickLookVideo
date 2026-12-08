@@ -21,7 +21,7 @@
 		AB14D10230928B45009AACB2 /* QLVideo Formats.debug.dylib in Embed libraries */ = {isa = PBXBuildFile; fileRef = AB14D0F5309287E1009AACB2 /* QLVideo Formats.debug.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		AB14D1103099FB16009AACB2 /* MockByteSource.m in Sources */ = {isa = PBXBuildFile; fileRef = AB14D1063093D56F009AACB2 /* MockByteSource.m */; };
 		AB1DB93530618A4A00A1FBFC /* schema.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = AB1DB93430618A4A00A1FBFC /* schema.xcstrings */; };
-		AB31E70630925A440001240F /* tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB38FD9F3092479F00EBDDEF /* tests.swift */; };
+		AB31E70630925A440001240F /* formatreadertests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB38FD9F3092479F00EBDDEF /* formatreadertests.swift */; };
 		AB31E72730927D3E0001240F /* libavformat.63.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = ABACB7CA3037463B00D96E8B /* libavformat.63.dylib */; };
 		AB31E72830927D3E0001240F /* libavutil.61.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = ABACB7CB3037463B00D96E8B /* libavutil.61.dylib */; };
 		AB31E72930927D3E0001240F /* libswresample.7.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = ABACB7CC3037463B00D96E8B /* libswresample.7.dylib */; };
@@ -41,6 +41,7 @@
 		AB3AD4E22FEEBF380016453D /* MediaExtensionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB3AD4E12FEEBF2B0016453D /* MediaExtensionsView.swift */; };
 		AB414A7330BDD9E300353579 /* videodecoder-vt.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB414A7230BDD9DA00353579 /* videodecoder-vt.swift */; };
 		AB414A7530BEF59B00353579 /* pixelbufferconfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB414A7430BEF59500353579 /* pixelbufferconfig.swift */; };
+		AB414A7730C579E300353579 /* endtoendtests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB414A7630C579DD00353579 /* endtoendtests.swift */; };
 		AB49FBA22923B5DD00B126C0 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB49FB952923B5BB00B126C0 /* AppDelegate.swift */; };
 		AB49FBB92923CF1C00B126C0 /* QLVideo Metadata.mdimporter in Embed mdimporter */ = {isa = PBXBuildFile; fileRef = AB9FB56D1965DD7200D39647 /* QLVideo Metadata.mdimporter */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		AB5CF124304723C900DA6A16 /* averror.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB5CF110304723C900DA6A16 /* averror.swift */; };
@@ -332,11 +333,12 @@
 		AB35B6B030600D5100A8BDF0 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 		AB35B6B230603D9600A8BDF0 /* callbacks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = callbacks.h; sourceTree = "<group>"; };
 		AB35B6B330603D9600A8BDF0 /* callbacks.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = callbacks.m; sourceTree = "<group>"; };
-		AB38FD9F3092479F00EBDDEF /* tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = tests.swift; sourceTree = "<group>"; };
+		AB38FD9F3092479F00EBDDEF /* formatreadertests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = formatreadertests.swift; sourceTree = "<group>"; };
 		AB3AD4DF2FEEADDC0016453D /* test-vp8-vorbis-webvtt.qlvideo */ = {isa = PBXFileReference; lastKnownFileType = file; path = "test-vp8-vorbis-webvtt.qlvideo"; sourceTree = "<group>"; };
 		AB3AD4E12FEEBF2B0016453D /* MediaExtensionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaExtensionsView.swift; sourceTree = "<group>"; };
 		AB414A7230BDD9DA00353579 /* videodecoder-vt.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "videodecoder-vt.swift"; sourceTree = "<group>"; };
 		AB414A7430BEF59500353579 /* pixelbufferconfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = pixelbufferconfig.swift; sourceTree = "<group>"; };
+		AB414A7630C579DD00353579 /* endtoendtests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = endtoendtests.swift; sourceTree = "<group>"; };
 		AB49FB6F2922769F00B126C0 /* QuickLook Video.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "QuickLook Video.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AB49FB7A292276A100B126C0 /* QuickLookVideo.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = QuickLookVideo.entitlements; sourceTree = "<group>"; };
 		AB49FB952923B5BB00B126C0 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
@@ -546,7 +548,8 @@
 			isa = PBXGroup;
 			children = (
 				AB31E722309271450001240F /* QuickLook Video Tests.xctestplan */,
-				AB38FD9F3092479F00EBDDEF /* tests.swift */,
+				AB414A7630C579DD00353579 /* endtoendtests.swift */,
+				AB38FD9F3092479F00EBDDEF /* formatreadertests.swift */,
 			);
 			path = tests;
 			sourceTree = SOURCE_ROOT;
@@ -1206,7 +1209,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				AB31E70630925A440001240F /* tests.swift in Sources */,
+				AB414A7730C579E300353579 /* endtoendtests.swift in Sources */,
+				AB31E70630925A440001240F /* formatreadertests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

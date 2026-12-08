@@ -1,5 +1,5 @@
 //
-//  dealloc.swift
+//  formatreadertests.swift
 //  QLVideo
 //
 
@@ -19,8 +19,8 @@ struct FormatReaderTests {
         try #require(testdir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory ?? false)
     }
 
-    @Test("FormatReader deinit", .bug("https://github.com/Marginal/QuickLookVideo/issues/214")) func testdeinit()
-        async throws
+    @Test("FormatReader deinit", .bug("https://github.com/Marginal/QuickLookVideo/issues/214"))
+    func testdeinit() async throws
     {
         let files = try FileManager.default.contentsOfDirectory(
             at: testdir,
