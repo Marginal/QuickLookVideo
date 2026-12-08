@@ -36,7 +36,6 @@ extension VideoDecoder {
                 as CFDictionary,
             imageBufferAttributes: [
                 // Prevent compressed formats which we can't copy by specifying acceptable biplanar formats.
-                // Assume the codec will downshift 12 or 16 bit to 10bit
                 kCVPixelBufferPixelFormatTypeKey: [
                     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,  // 420v
                     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,  // 420f
@@ -59,6 +58,7 @@ extension VideoDecoder {
         )
         guard status == noErr, session != nil else {
             // Typically -12906:kVTCouldNotFindVideoDecoderErr, or -12907:kVTCouldNotCreateInstanceErr,
+            // or -12911:kVTVideoDecoderMalfunctionErr for e.g. 12 or 16 bit HEVC,
             // or -12913:kVTVideoDecoderNotAvailableNowErr for e.g. 10bit H264 on Intel
             if TRACE_VIDEODECODER { logger.debug("VideoDecoder failed to create VideoToolbox session: \(status)") }
             return nil
@@ -119,7 +119,6 @@ extension VideoDecoder {
             dstAttachment.setDictionary(attachment as! [AnyHashable: Any])
         }
 
-        // TODO: infoFlagsOut.framedropped, displayimmediately timout or VTDecompressionSessionWaitForAsynchronousFrames?
         let status = VTDecompressionSessionDecodeFrame(
             vtDecompressionSession!,
             sampleBuffer: vtCompatibleSampleBuffer!,
