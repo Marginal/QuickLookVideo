@@ -219,7 +219,8 @@ class FormatReader: NSObject, MEFormatReader {
                 }
             }
         }
-        if artStream >= 0,
+        if SOFTWARE_DECODE {  // Ignore any cover art and force thumbnail generation
+        } else if artStream >= 0,
             // Found at least one cover art
             let stream = fmt_ctx!.pointee.streams[artStream],
             let params = stream.pointee.codecpar,

@@ -9,6 +9,7 @@ import Foundation
 import MediaExtension
 import OSLog
 
+// Force use of our MEVideoDecoder implementation even for natively supported codecs
 #if DEBUG
     let SOFTWARE_DECODE = false
 #else
