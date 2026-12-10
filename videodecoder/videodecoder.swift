@@ -403,8 +403,8 @@ class VideoDecoder: NSObject, MEVideoDecoder {
             {
                 params.pointee.chroma_location = chromaLocationFFmpeg
             }
-            logger.warning(
-                "VideoDecoder: No AVCodecParameters in \(String(describing: self.formatDescription), privacy: .public))"
+            logger.log(
+                "VideoDecoder: Decoding system muxed \(String(describing: self.formatDescription), privacy: .public))"
             )
         } else {
             logger.error("VideoDecoder: No AVCodecParameters in \(String(describing: self.formatDescription), privacy: .public))")
@@ -472,12 +472,6 @@ class VideoDecoder: NSObject, MEVideoDecoder {
                 throw MEError(.unsupportedFeature)
             }
         }
-
-        let pix_fmt_name = av_get_pix_fmt_name(dec_ctx!.pointee.pix_fmt)
-        let color_space_name = av_color_space_name(dec_ctx!.pointee.colorspace)
-        logger.log(
-            "VideoDecoder: Decoding \(self.dec_ctx!.pointee.width)x\(self.dec_ctx!.pointee.height), \(pix_fmt_name != nil ? String(cString: pix_fmt_name!) : "unknown", privacy: .public) \(color_space_name != nil ? String(cString: color_space_name!) : "unknown", privacy: .public), B frames:\(self.dec_ctx!.pointee.has_b_frames) Delay:\(self.dec_ctx!.pointee.delay), with \(self.dec_ctx!.pointee.active_thread_type == FF_THREAD_FRAME ? "frame" : (self.dec_ctx!.pointee.active_thread_type == FF_THREAD_SLICE ? "slice" : "no"), privacy: .public) threading \(self.dec_ctx!.pointee.thread_count) threads"
-        )
     }
 
     deinit {
@@ -556,8 +550,9 @@ class VideoDecoder: NSObject, MEVideoDecoder {
         watchdog = nil
 
         // Discontinuous seek
+        let firstFrame = baselineTime == DispatchTime(uptimeNanoseconds: 0)
         if sampleBuffer.attachments[.resetDecoderBeforeDecoding]?.value as? Bool ?? false
-            || baselineTime == DispatchTime(uptimeNanoseconds: 0)  // decoder (re)initted without a Reset
+            || firstFrame  // decoder (re)initted without a Reset
         {
             // Rebase watchdog
             baselineTime = DispatchTime.now()
@@ -578,6 +573,23 @@ class VideoDecoder: NSObject, MEVideoDecoder {
         // Queue completionHandler for this item
         withStateLock {
             inFlight[sampleBuffer.presentationTimeStamp.value] = completionHandler
+        }
+
+        if firstFrame {
+            // Second attempt to set up VideoToolbox for avc3/hev1 from .mp4/.mov, this time with SPS/PPS/VPS extracted from first frame
+            if vtDecompressionSession == nil && (codecType == 0x6176_6333 || codecType == 0x6865_7631),  // 'avc3' or 'hev1'
+                let session = createVtSession(sampleBuffer: sampleBuffer)
+            {
+                vtDecompressionSession = session
+                logger.log("VideoDecoder using VideoToolbox with extracted SPS/PPS/VPS for format conversion")
+            }
+            if vtDecompressionSession == nil {
+                let pix_fmt_name = av_get_pix_fmt_name(dec_ctx!.pointee.pix_fmt)
+                let color_space_name = av_color_space_name(dec_ctx!.pointee.colorspace)
+                logger.log(
+                    "VideoDecoder: Decoding \(self.dec_ctx!.pointee.width)x\(self.dec_ctx!.pointee.height), \(pix_fmt_name != nil ? String(cString: pix_fmt_name!) : "unknown", privacy: .public) \(color_space_name != nil ? String(cString: color_space_name!) : "unknown", privacy: .public), B frames:\(self.dec_ctx!.pointee.has_b_frames) Delay:\(self.dec_ctx!.pointee.delay), with \(self.dec_ctx!.pointee.active_thread_type == FF_THREAD_FRAME ? "frame" : (self.dec_ctx!.pointee.active_thread_type == FF_THREAD_SLICE ? "slice" : "no"), privacy: .public) threading \(self.dec_ctx!.pointee.thread_count) threads"
+                )
+            }
         }
 
         // Decode
@@ -622,7 +634,9 @@ class VideoDecoder: NSObject, MEVideoDecoder {
 
     private func decodeOne(sampleBuffer: CMSampleBuffer, options: MEDecodeFrameOptions) {
         let startTimeNs = DispatchTime.now().uptimeNanoseconds  // for metrics
-        assert(inFlight[sampleBuffer.presentationTimeStamp.value] != nil, "VideoDecoder decodeFrame: Overrun")
+        #if DEBUG
+            withStateLock { assert(inFlight[sampleBuffer.presentationTimeStamp.value] != nil, "VideoDecoder decodeFrame: Overrun") }
+        #endif
         guard let blockBuffer = sampleBuffer.dataBuffer, blockBuffer.isEmpty == false, blockBuffer.isContiguous else {
             logger.error(
                 "VideoDecoder at dts:\(sampleBuffer.decodeTimeStamp, privacy: .public) pts:\(sampleBuffer.presentationTimeStamp, privacy: .public) dur:\(sampleBuffer.duration, privacy: .public) decodeFrame: Supplied sample data is not contiguous"
