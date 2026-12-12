@@ -298,7 +298,7 @@ extension VideoDecoder {
     // MARK: Extract SPS/PPS/VPS from a sampleBuffer
 
     // Build a VT-compatible CMVideoFormatDescription from in-band parameter sets found in one compressed sample.
-    // Supports media subtypes avc3 (H.264) and hev1 (HEVC), and both Annex-B + length-prefixed layouts.
+    // Supports media subtypes avc3 (H.264) and hev1 (HEVC), but not Annex-B since VideoToolbox doesn't
     func createVtCompatibleFormatDescription(sampleBuffer: CMSampleBuffer) -> CMVideoFormatDescription? {
         var totalLength = 0
         var data: UnsafeMutablePointer<Int8>?
@@ -317,23 +317,22 @@ extension VideoDecoder {
 
         switch formatDescription.mediaSubType.rawValue {
         case 0x6176_6333:  // 'avc3'
-            // CMVideoFormatDescriptionGetH264ParameterSetAtIndex requires at least one SPS and one PPS
-            let parsed = extractH264ParameterSets(from: sampleData)
-            let storage = parsed.ps.map { Array($0) }  // [[UInt8]]
+            guard let parsed = NALunits(H264SampleData: sampleData) else { return nil }
+            let storage = parsed.units.map { Array($0) }  // [[UInt8]]
             let psPointers: [UnsafePointer<UInt8>] = storage.map { data in
                 data.withUnsafeBytes { $0.bindMemory(to: UInt8.self).baseAddress! }
             }
-            let psSizes: [Int] = parsed.ps.map(\.count)
+            let psSizes: [Int] = parsed.units.map(\.count)
 
             var newFormatDescription: CMFormatDescription?
             let status = psPointers.withUnsafeBufferPointer { pPtr in
                 psSizes.withUnsafeBufferPointer { sPtr in
                     CMVideoFormatDescriptionCreateFromH264ParameterSets(
                         allocator: kCFAllocatorDefault,
-                        parameterSetCount: parsed.ps.count,
+                        parameterSetCount: parsed.units.count,
                         parameterSetPointers: pPtr.baseAddress!,
                         parameterSetSizes: sPtr.baseAddress!,
-                        nalUnitHeaderLength: Int32(parsed.nalUnitHeaderLength),
+                        nalUnitHeaderLength: Int32(parsed.headerLength),
                         formatDescriptionOut: &newFormatDescription
                     )
                 }
@@ -345,23 +344,22 @@ extension VideoDecoder {
             return newFormatDescription
 
         case 0x6865_7631:  // 'hev1'
-            // CMVideoFormatDescriptionGetHEVCParameterSetAtIndex requires at least one VPS+SPS+PPS
-            let parsed = extractHEVCParameterSets(from: sampleData)
-            let storage = parsed.ps.map { Array($0) }  // [[UInt8]]
+            guard let parsed = NALunits(HEVCSampleData: sampleData) else { return nil }
+            let storage = parsed.units.map { Array($0) }  // [[UInt8]]
             let psPointers: [UnsafePointer<UInt8>] = storage.map { data in
                 data.withUnsafeBytes { $0.bindMemory(to: UInt8.self).baseAddress! }
             }
-            let psSizes: [Int] = parsed.ps.map(\.count)
+            let psSizes: [Int] = parsed.units.map(\.count)
 
             var newFormatDescription: CMFormatDescription?
             let status = psPointers.withUnsafeBufferPointer { pPtr in
                 psSizes.withUnsafeBufferPointer { sPtr in
                     CMVideoFormatDescriptionCreateFromHEVCParameterSets(
                         allocator: kCFAllocatorDefault,
-                        parameterSetCount: parsed.ps.count,
+                        parameterSetCount: parsed.units.count,
                         parameterSetPointers: pPtr.baseAddress!,
                         parameterSetSizes: sPtr.baseAddress!,
-                        nalUnitHeaderLength: Int32(parsed.nalUnitHeaderLength),
+                        nalUnitHeaderLength: Int32(parsed.headerLength),
                         extensions: CMFormatDescriptionGetExtensions(formatDescription),  // preserve any HDR metadata
                         formatDescriptionOut: &newFormatDescription
                     )
@@ -376,139 +374,6 @@ extension VideoDecoder {
         default:
             return nil
         }
-    }
-
-    // MARK: - NAL parsing (Annex-B or length-prefixed)
-
-    private struct ParsedNALs {
-        var units: [Data] = []
-        var ps: [Data] = []  // VPS/SPS/PPS/SPS_EXT
-        var nalUnitHeaderLength = 0  // 4 for Annex-B or 4/2/1 for length-prefixed
-    }
-
-    private func extractH264ParameterSets(from sampleData: Data) -> ParsedNALs {
-        var nals = parseNALUnits(from: sampleData)
-        for nal in nals.units {
-            guard !nal.isEmpty else { continue }
-            let nalType = nal[0] & 0x1F
-            if [7, 8, 13].contains(nalType) {  // SPS, PPS, SPS_EXT
-                nals.ps.append(nal)
-            }
-        }
-        return nals
-    }
-
-    private func extractHEVCParameterSets(from sampleData: Data) -> ParsedNALs {
-        var nals = parseNALUnits(from: sampleData)
-        for nal in nals.units {
-            guard nal.count >= 2 else { continue }
-            let nalType = (nal[0] >> 1) & 0x3F
-            if [32, 33, 34].contains(nalType) {  // VPS, SPS, PPS
-                nals.ps.append(nal)
-            }
-        }
-        return nals
-    }
-
-    private func parseNALUnits(from sampleData: Data) -> ParsedNALs {
-        let b = [UInt8](sampleData.prefix(4))
-        if sampleData.count >= 4,
-            (b[0] == 0 && b[1] == 0 && b[2] == 1) || (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1)
-        {
-            // Annex-B
-            return ParsedNALs(units: splitAnnexBNALUnits(sampleData), nalUnitHeaderLength: 4)
-        }
-
-        // Try common length-prefix sizes. 4 first, then 2, then 1.
-        for lenSize in [4, 2, 1] {
-            let units = splitLengthPrefixedNALUnits(sampleData, lengthFieldBytes: lenSize)
-            if !units.isEmpty {
-                return ParsedNALs(units: units, nalUnitHeaderLength: lenSize)
-            }
-        }
-
-        return ParsedNALs()
-    }
-
-    private func splitAnnexBNALUnits(_ data: Data) -> [Data] {
-        let bytes = [UInt8](data)
-        let n = bytes.count
-        var starts: [Int] = []
-        var i = 0
-
-        while i + 3 < n {
-            if i + 4 < n, bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 0, bytes[i + 3] == 1 {
-                starts.append(i)
-                i += 4
-            } else if bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1 {
-                starts.append(i)
-                i += 3
-            } else {
-                i += 1
-            }
-        }
-
-        guard !starts.isEmpty else { return [] }
-        var out: [Data] = []
-        out.reserveCapacity(starts.count)
-
-        for idx in 0..<starts.count {
-            let startCodePos = starts[idx]
-            let nextStart = (idx + 1 < starts.count) ? starts[idx + 1] : n
-
-            let scLen: Int
-            if startCodePos + 3 < n,
-                bytes[startCodePos] == 0, bytes[startCodePos + 1] == 0, bytes[startCodePos + 2] == 0, bytes[startCodePos + 3] == 1
-            {
-                scLen = 4
-            } else {
-                scLen = 3
-            }
-
-            let nalStart = startCodePos + scLen
-            if nalStart < nextStart {
-                var nalEnd = nextStart
-                // Trim trailing zero padding.
-                while nalEnd > nalStart && bytes[nalEnd - 1] == 0 { nalEnd -= 1 }
-                if nalEnd > nalStart {
-                    out.append(Data(bytes[nalStart..<nalEnd]))
-                }
-            }
-        }
-        return out
-    }
-
-    private func splitLengthPrefixedNALUnits(_ data: Data, lengthFieldBytes: Int) -> [Data] {
-        let bytes = [UInt8](data)
-        let n = bytes.count
-        var i = 0
-        var out: [Data] = []
-
-        func readLength(_ offset: Int) -> Int {
-            switch lengthFieldBytes {
-            case 1:
-                return Int(bytes[offset])
-            case 2:
-                return (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
-            case 4:
-                return (Int(bytes[offset]) << 24) | (Int(bytes[offset + 1]) << 16)
-                    | (Int(bytes[offset + 2]) << 8) | Int(bytes[offset + 3])
-            default:
-                return -1
-            }
-        }
-
-        while i + lengthFieldBytes <= n {
-            let nalLen = readLength(i)
-            if nalLen <= 0 { return [] }
-            i += lengthFieldBytes
-            if i + nalLen > n { return [] }
-
-            out.append(Data(bytes[i..<(i + nalLen)]))
-            i += nalLen
-        }
-
-        return (i == n) ? out : []  // Should match if we've got the right lengthFieldBytes
     }
 
     // Helper to convert FourCC to readable string
