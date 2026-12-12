@@ -347,31 +347,56 @@ extension VideoDecoder {
         case 0x6865_7631:  // 'hev1'
             // CMVideoFormatDescriptionGetHEVCParameterSetAtIndex requires at least one VPS+SPS+PPS
             let parsed = extractHEVCParameterSets(from: sampleData)
-            let storage = parsed.ps.map { Array($0) }  // [[UInt8]]
-            let psPointers: [UnsafePointer<UInt8>] = storage.map { data in
-                data.withUnsafeBytes { $0.bindMemory(to: UInt8.self).baseAddress! }
-            }
+            guard !parsed.ps.isEmpty else { return nil }
+            let parameterSetBytes = Data(parsed.ps.joined())
             let psSizes: [Int] = parsed.ps.map(\.count)
 
             var newFormatDescription: CMFormatDescription?
-            let status = psPointers.withUnsafeBufferPointer { pPtr in
-                psSizes.withUnsafeBufferPointer { sPtr in
+            let status = parameterSetBytes.withUnsafeBytes { bytes in
+                let base = bytes.bindMemory(to: UInt8.self).baseAddress!
+                var offset = 0
+                let pointers = psSizes.map { size in
+                    defer { offset += size }
+                    return base.advanced(by: offset)
+                }
+                return psSizes.withUnsafeBufferPointer { sPtr in
                     CMVideoFormatDescriptionCreateFromHEVCParameterSets(
                         allocator: kCFAllocatorDefault,
                         parameterSetCount: parsed.ps.count,
-                        parameterSetPointers: pPtr.baseAddress!,
+                        parameterSetPointers: pointers,
                         parameterSetSizes: sPtr.baseAddress!,
                         nalUnitHeaderLength: Int32(parsed.nalUnitHeaderLength),
-                        extensions: CMFormatDescriptionGetExtensions(formatDescription),  // preserve any HDR metadata
+                        extensions: nil,
                         formatDescriptionOut: &newFormatDescription
                     )
                 }
             }
-            guard status == noErr else { return nil }
+            let atomsKey = kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms
+            guard status == noErr, let newFormatDescription,
+                let rebuiltAtoms = CMFormatDescriptionGetExtension(newFormatDescription, extensionKey: atomsKey)
+                    as? [String: Any],
+                let rebuiltConfiguration = rebuiltAtoms["hvcC"] as? Data
+            else { return nil }
+
+            // Passing the original atoms to the parameter-set API overrides the generated hvcC.
+            // Replace that atom while preserving the other atoms and metadata such as HDR colour information.
+            var extensions = CMFormatDescriptionGetExtensions(formatDescription) as? [String: Any] ?? [:]
+            var atoms = extensions[atomsKey as String] as? [String: Any] ?? [:]
+            atoms["hvcC"] = rebuiltConfiguration
+            extensions[atomsKey as String] = atoms
+            var mergedFormatDescription: CMFormatDescription?
+            guard CMVideoFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                codecType: newFormatDescription.mediaSubType.rawValue,
+                width: newFormatDescription.dimensions.width,
+                height: newFormatDescription.dimensions.height,
+                extensions: extensions as CFDictionary,
+                formatDescriptionOut: &mergedFormatDescription
+            ) == noErr, let mergedFormatDescription else { return nil }
             if TRACE_VIDEODECODER {
-                logger.debug("VideDecoder: new \(String(describing: newFormatDescription!), privacy: .public)")
+                logger.debug("VideDecoder: new \(String(describing: mergedFormatDescription), privacy: .public)")
             }
-            return newFormatDescription
+            return mergedFormatDescription
 
         default:
             return nil
