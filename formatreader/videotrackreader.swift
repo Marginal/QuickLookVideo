@@ -167,43 +167,126 @@ class VideoTrackReader: TrackReader, METrackReader {
             // avc1 / MPEG-4 part 10
             // https://developer.apple.com/documentation/quicktime-file-format/avc_decoder_configuration_atom
             extract_extradata()  // build extradata if required info is in-band
+            // Validate extradata contains at least one SPS and PPS and is not Annex-B so is likely acceptable to VideoToolbox-based codecs
+            var tmpFormatDescription: CMVideoFormatDescription?
             if params.pointee.extradata_size >= 23,
                 let desc = CFDataCreateWithBytesNoCopy(
                     kCFAllocatorDefault,
                     params.pointee.extradata,  // will be deep copied by CMVideoFormatDescriptionCreate
                     CFIndex(params.pointee.extradata_size),
                     kCFAllocatorNull  // extradata will be deallocated by avformat_close_input()
-                )
+                ),
+                CMVideoFormatDescriptionCreate(
+                    allocator: kCFAllocatorDefault,
+                    codecType: kCMVideoCodecType_H264,
+                    width: params.pointee.width,
+                    height: params.pointee.height,
+                    extensions: [kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: ["avcC" as CFString: desc]]
+                        as CFDictionary,
+                    formatDescriptionOut: &tmpFormatDescription
+                ) == noErr,
+                let tmpFormatDescription
             {
-                extensions[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = ["avcC" as CFString: desc]
-                codecType = VTSupported(codecType: kCMVideoCodecType_H264, pixelFormat: AVPixelFormat(params.pointee.format))
+                var count = 0
+                var i = 0
+                var sps_count = 0
+                var pps_count = 0
+                repeat {
+                    var p: UnsafePointer<UInt8>?
+                    var n: Int = 0
+                    guard
+                        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                            tmpFormatDescription,
+                            parameterSetIndex: i,
+                            parameterSetPointerOut: &p,
+                            parameterSetSizeOut: &n,
+                            parameterSetCountOut: &count,
+                            nalUnitHeaderLengthOut: nil
+                        ) == noErr, let p, n > 1
+                    else { break }
+                    let nalType = p[0] & 0x1F
+                    if nalType == 7 { sps_count += 1 } else if nalType == 8 { pps_count += 1 }
+                    i += 1
+                } while i < count
+                if sps_count > 0, pps_count > 0 {
+                    extensions[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = ["avcC" as CFString: desc]
+                    codecType = VTSupported(
+                        codecType: kCMVideoCodecType_H264,
+                        pixelFormat: AVPixelFormat(params.pointee.format)
+                    )
+                }
             }
         case AV_CODEC_ID_HEVC:
             // MPEG-4 Part 15
             extract_extradata()  // build extradata if required info is in-band
+            // Validate extradata contains at least one VPS, SPS and PPS and is not Annex-B so is likely acceptable to VideoToolbox-based codecs
+            var tmpFormatDescription: CMVideoFormatDescription?
             if params.pointee.extradata_size >= 23,
                 let desc = CFDataCreateWithBytesNoCopy(
                     kCFAllocatorDefault,
                     params.pointee.extradata,  // will be deep copied by CMVideoFormatDescriptionCreate
                     CFIndex(params.pointee.extradata_size),
                     kCFAllocatorNull  // extradata will be deallocated by avformat_close_input()
-                )
+                ),
+                CMVideoFormatDescriptionCreate(
+                    allocator: kCFAllocatorDefault,
+                    codecType: kCMVideoCodecType_H264,
+                    width: params.pointee.width,
+                    height: params.pointee.height,
+                    extensions: [kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: ["hvcC" as CFString: desc]]
+                        as CFDictionary,
+                    formatDescriptionOut: &tmpFormatDescription
+                ) == noErr,
+                let tmpFormatDescription
             {
-                var atoms: [CFString: CFData] = ["hvcC" as CFString: desc]
-                if let dovi = DolbyVisionConfig(),
-                    dovi.pointee.dv_profile == 5 || dovi.pointee.dv_profile == 8,
-                    VTIsHardwareDecodeSupported(kCMVideoCodecType_DolbyVisionHEVC)
-                {
-                    // Not all profiles are supported https://professionalsupport.dolby.com/s/article/Apple-macOS-Overview
-                    let dvAtom = DolbyVisionAtom(dovi: dovi.pointee)
-                    atoms[dvAtom.0] = dvAtom.1
-                    codecType = kCMVideoCodecType_DolbyVisionHEVC
-                    logger.log("HEVC w/ Dolby Vision \(dovi.pointee.dv_profile) decode available: yes")
-                } else {
-                    // Fall back to vanilla HDR. Don't set Dolby Vision atom since it will cause decode to fail.
-                    codecType = VTSupported(codecType: kCMVideoCodecType_HEVC, pixelFormat: AVPixelFormat(params.pointee.format))
+                var count = 0
+                var i = 0
+                var vps_count = 0
+                var sps_count = 0
+                var pps_count = 0
+                repeat {
+                    var p: UnsafePointer<UInt8>?
+                    var n: Int = 0
+                    guard
+                        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                            tmpFormatDescription,
+                            parameterSetIndex: i,
+                            parameterSetPointerOut: &p,
+                            parameterSetSizeOut: &n,
+                            parameterSetCountOut: &count,
+                            nalUnitHeaderLengthOut: nil
+                        ) == noErr, let p, n > 2
+                    else { break }
+                    let nalType = (p[0] >> 1) & 0x3F
+                    if nalType == 32 {
+                        vps_count += 1
+                    } else if nalType == 33 {
+                        sps_count += 1
+                    } else if nalType == 34 {
+                        pps_count += 1
+                    }
+                    i += 1
+                } while i < count
+                if vps_count > 0, sps_count > 0, pps_count > 0 {
+                    var atoms: [CFString: CFData] = ["hvcC" as CFString: desc]
+                    if let dovi = DolbyVisionConfig(),
+                        dovi.pointee.dv_profile == 5 || dovi.pointee.dv_profile == 8,
+                        VTIsHardwareDecodeSupported(kCMVideoCodecType_DolbyVisionHEVC)
+                    {
+                        // Not all profiles are supported https://professionalsupport.dolby.com/s/article/Apple-macOS-Overview
+                        let dvAtom = DolbyVisionAtom(dovi: dovi.pointee)
+                        atoms[dvAtom.0] = dvAtom.1
+                        codecType = kCMVideoCodecType_DolbyVisionHEVC
+                        logger.log("HEVC w/ Dolby Vision \(dovi.pointee.dv_profile) decode available: yes")
+                    } else {
+                        // Fall back to vanilla HDR. Don't set Dolby Vision atom since it will cause decode to fail.
+                        codecType = VTSupported(
+                            codecType: kCMVideoCodecType_HEVC,
+                            pixelFormat: AVPixelFormat(params.pointee.format)
+                        )
+                    }
+                    extensions[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = atoms as CFDictionary
                 }
-                extensions[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = atoms as CFDictionary
             }
         case AV_CODEC_ID_VP9:
             // https://www.webmproject.org/vp9/mp4/#vp-codec-configuration-box
