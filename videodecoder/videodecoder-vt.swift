@@ -343,7 +343,7 @@ extension VideoDecoder {
             }
             return newFormatDescription
 
-        case 0x6865_7631:  // 'hev1'
+        case 0x6865_7631, 0x6476_6865:  // 'hev1', 'dvhe' but we drop DV
             guard let parsed = NALunits(HEVCSampleData: sampleData) else { return nil }
             let storage = parsed.units.map { Array($0) }  // [[UInt8]]
             let psPointers: [UnsafePointer<UInt8>] = storage.map { data in
@@ -360,7 +360,7 @@ extension VideoDecoder {
                         parameterSetPointers: pPtr.baseAddress!,
                         parameterSetSizes: sPtr.baseAddress!,
                         nalUnitHeaderLength: Int32(parsed.headerLength),
-                        extensions: CMFormatDescriptionGetExtensions(formatDescription),  // preserve any HDR metadata
+                        extensions: nil, // Existing extensions unlikely to contain anything of value and risk upsetting the codec
                         formatDescriptionOut: &newFormatDescription
                     )
                 }

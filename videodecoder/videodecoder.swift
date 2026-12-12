@@ -577,7 +577,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
 
         if firstFrame {
             // Second attempt to set up VideoToolbox for avc3/hev1 from .mp4/.mov, this time with SPS/PPS/VPS extracted from first frame
-            if vtDecompressionSession == nil && [0x6176_6333, 0x6865_7631, 0x4832_3634].contains(codecType),  // 'avc3', 'hev1' or 'H264'
+            if vtDecompressionSession == nil && [0x6176_6333, 0x4832_3634, 0x6865_7631, 0x6476_6865].contains(codecType),  // 'avc3', 'H264', 'hev1' or 'dvhe'
                 let session = createVtSession(sampleBuffer: sampleBuffer)
             {
                 vtDecompressionSession = session
