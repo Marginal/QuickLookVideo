@@ -24,7 +24,7 @@ class VideoTrackReader: TrackReader, METrackReader {
         AV_CODEC_ID_MPEG1VIDEO: 0x4d50_3156,  // 'MP1V' FFmpeg is more tolerant of poor encoding than CoreVideo
         AV_CODEC_ID_MPEG2VIDEO: 0x4d50_3256,  // 'MP2V' FFmpeg is more tolerant of poor encoding than CoreVideo
         AV_CODEC_ID_MPEG4: 0x4d50_3456,  // 'MP4V' FFmpeg is more tolerant of DivX and MS flavours of MPEG4 than VideoToolbox
-        AV_CODEC_ID_H264: 0x4832_3634,  // 'H264' fallback for missing sample configuration
+        AV_CODEC_ID_H264: 0x4832_3634,  // 'H264' fallback for missing sample configuration. Also .avi demuxed by macOS
         AV_CODEC_ID_HEVC: 0x4845_5643,  // 'HEVC' fallback for missing sample configuration
         AV_CODEC_ID_VP8: 0x5650_3820,  // 'VP8 ' somehow supported in Safari but not by AVFoundation
         AV_CODEC_ID_VP9: 0x5650_3920,  // 'VP9 ' not supported by AVFoundation unless client calls VTRegisterSupplementalVideoDecoderIfAvailable

@@ -65,6 +65,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
         0x4449_5634: AV_CODEC_ID_MSMPEG4V3,  // 'DIV4'
         0x4449_5635: AV_CODEC_ID_MSMPEG4V3,  // 'DIV5'
         0x4449_5636: AV_CODEC_ID_MSMPEG4V3,  // 'DIV6'
+        0x4832_3634: AV_CODEC_ID_H264,  // 'H264' from .avi
         0x6176_6333: AV_CODEC_ID_H264,  // 'avc3'
         // 'dva1'/'dvav' Dolby Vision Profile 9 for avc1/avc3. But can't find any samples to test.
         0x6865_7631: AV_CODEC_ID_HEVC,  // 'hev1'
@@ -79,7 +80,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
         0x4d50_3456: kCMVideoCodecType_MPEG4Video,  // 'MPV4' made up FourCC from videotrackreader
         kCMVideoCodecType_H264: kCMVideoCodecType_H264,  // 'avc1'
         0x6176_6333: kCMVideoCodecType_H264,  // 'avc3'
-        0x4832_3634: kCMVideoCodecType_H264,  // 'H264' made up FourCC from videotrackreader
+        0x4832_3634: kCMVideoCodecType_H264,  // 'H264' made up FourCC from videotrackreader. Also from .avi
         kCMVideoCodecType_HEVC: kCMVideoCodecType_HEVC,  // 'hvc1'
         0x6865_7631: kCMVideoCodecType_HEVC,  // 'hev1'
         0x4845_5643: kCMVideoCodecType_HEVC,  // 'HEVC' made up FourCC from videotrackreader
@@ -309,50 +310,49 @@ class VideoDecoder: NSObject, MEVideoDecoder {
                     }
                 }
             case AV_CODEC_ID_H264, AV_CODEC_ID_HEVC:
-                // H.264 or HEVC with or without Dolby Vision, but if we got here then without SPS/PPS
-                let atom = codecID == AV_CODEC_ID_H264 ? "avcC" as CFString : "hvcC" as CFString
-                guard
-                    let sampleDesc = formatDescription.extensions[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms]
-                        as? [CFString: Data],
+                // H.264 or HEVC with or without Dolby Vision, but if we got here then either without SPS/PPS
+                // or tagged as such (so if there's a parameter set atom decode it anyway in case it is useful).
+                let atom = codecID == AV_CODEC_ID_HEVC ? "hvcC" as CFString : "avcC" as CFString
+                if let sampleDesc = formatDescription.extensions[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms]
+                    as? [CFString: Data],
                     let desc = sampleDesc[atom]
-                else {
-                    throw MEError(.invalidParameter)  // FFmpeg won't be able to decode so better to fail now
-                }
-                params.pointee.extradata_size = Int32(desc.count)
-                let extraData = av_mallocz(Int(params.pointee.extradata_size + AV_INPUT_BUFFER_PADDING_SIZE))!
-                params.pointee.extradata = extraData.assumingMemoryBound(to: UInt8.self)
-                desc.copyBytes(to: params.pointee.extradata, count: desc.count)
-
-                // Dolby Vision. See ff_isom_parse_dvcc_dvvc(). CoreVideo doesn't support setting DV (or HDR10+) metadata
-                // on CVPixelBuffers so we don't actually do anything in decodeFrame() with the per-frame metadata
-                var dovi_size = 0
-                if let doviDesc = sampleDesc["dvcC" as CFString] ?? sampleDesc["dvvC" as CFString],
-                    doviDesc.count >= 4,
-                    let dovi = av_dovi_alloc(&dovi_size)
                 {
-                    dovi.pointee.dv_version_major = doviDesc.bytes[0]
-                    dovi.pointee.dv_version_minor = doviDesc.bytes[1]
-                    let buf: UInt32 = (UInt32(doviDesc.bytes[2]) << 8) + UInt32(doviDesc.bytes[3])
-                    dovi.pointee.dv_profile = UInt8((buf >> 9) & 0x7f)  // 7 bits
-                    dovi.pointee.dv_level = UInt8((buf >> 3) & 0x3f)  // 6 bits
-                    dovi.pointee.rpu_present_flag = UInt8((buf >> 2) & 0x01)  // 1 bit
-                    dovi.pointee.el_present_flag = UInt8((buf >> 1) & 0x01)  // 1 bit
-                    dovi.pointee.bl_present_flag = UInt8(buf & 0x01)  // 1 bit
-                    if doviDesc.count >= 5 {
-                        dovi.pointee.dv_bl_signal_compatibility_id = (doviDesc.bytes[4] >> 4) & 0x0f  // 4 bits
-                        dovi.pointee.dv_md_compression = (doviDesc.bytes[4] >> 2) & 0x03  // 2 bits
-                    } else {
-                        dovi.pointee.dv_bl_signal_compatibility_id = 0
-                        dovi.pointee.dv_md_compression = 0
+                    params.pointee.extradata_size = Int32(desc.count)
+                    let extraData = av_mallocz(Int(params.pointee.extradata_size + AV_INPUT_BUFFER_PADDING_SIZE))!
+                    params.pointee.extradata = extraData.assumingMemoryBound(to: UInt8.self)
+                    desc.copyBytes(to: params.pointee.extradata, count: desc.count)
+
+                    // Dolby Vision. See ff_isom_parse_dvcc_dvvc(). CoreVideo doesn't support setting DV (or HDR10+) metadata
+                    // on CVPixelBuffers so we don't actually do anything in decodeFrame() with the per-frame metadata
+                    var dovi_size = 0
+                    if let doviDesc = sampleDesc["dvcC" as CFString] ?? sampleDesc["dvvC" as CFString],
+                        doviDesc.count >= 4,
+                        let dovi = av_dovi_alloc(&dovi_size)
+                    {
+                        dovi.pointee.dv_version_major = doviDesc.bytes[0]
+                        dovi.pointee.dv_version_minor = doviDesc.bytes[1]
+                        let buf: UInt32 = (UInt32(doviDesc.bytes[2]) << 8) + UInt32(doviDesc.bytes[3])
+                        dovi.pointee.dv_profile = UInt8((buf >> 9) & 0x7f)  // 7 bits
+                        dovi.pointee.dv_level = UInt8((buf >> 3) & 0x3f)  // 6 bits
+                        dovi.pointee.rpu_present_flag = UInt8((buf >> 2) & 0x01)  // 1 bit
+                        dovi.pointee.el_present_flag = UInt8((buf >> 1) & 0x01)  // 1 bit
+                        dovi.pointee.bl_present_flag = UInt8(buf & 0x01)  // 1 bit
+                        if doviDesc.count >= 5 {
+                            dovi.pointee.dv_bl_signal_compatibility_id = (doviDesc.bytes[4] >> 4) & 0x0f  // 4 bits
+                            dovi.pointee.dv_md_compression = (doviDesc.bytes[4] >> 2) & 0x03  // 2 bits
+                        } else {
+                            dovi.pointee.dv_bl_signal_compatibility_id = 0
+                            dovi.pointee.dv_md_compression = 0
+                        }
+                        av_packet_side_data_add(
+                            &params.pointee.coded_side_data,
+                            &params.pointee.nb_coded_side_data,
+                            AV_PKT_DATA_DOVI_CONF,
+                            dovi,
+                            dovi_size,
+                            0
+                        )
                     }
-                    av_packet_side_data_add(
-                        &params.pointee.coded_side_data,
-                        &params.pointee.nb_coded_side_data,
-                        AV_PKT_DATA_DOVI_CONF,
-                        dovi,
-                        dovi_size,
-                        0
-                    )
                 }
 
             default:
@@ -577,7 +577,7 @@ class VideoDecoder: NSObject, MEVideoDecoder {
 
         if firstFrame {
             // Second attempt to set up VideoToolbox for avc3/hev1 from .mp4/.mov, this time with SPS/PPS/VPS extracted from first frame
-            if vtDecompressionSession == nil && (codecType == 0x6176_6333 || codecType == 0x6865_7631),  // 'avc3' or 'hev1'
+            if vtDecompressionSession == nil && [0x6176_6333, 0x6865_7631, 0x4832_3634].contains(codecType),  // 'avc3', 'hev1' or 'H264'
                 let session = createVtSession(sampleBuffer: sampleBuffer)
             {
                 vtDecompressionSession = session

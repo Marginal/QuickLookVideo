@@ -316,7 +316,7 @@ extension VideoDecoder {
         let sampleData = Data(bytesNoCopy: data!, count: totalLength, deallocator: .none)
 
         switch formatDescription.mediaSubType.rawValue {
-        case 0x6176_6333:  // 'avc3'
+        case 0x6176_6333, 0x4832_3634:  // 'avc3', 'H264'
             guard let parsed = NALunits(H264SampleData: sampleData) else { return nil }
             let storage = parsed.units.map { Array($0) }  // [[UInt8]]
             let psPointers: [UnsafePointer<UInt8>] = storage.map { data in
