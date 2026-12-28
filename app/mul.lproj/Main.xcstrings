@@ -181,7 +181,7 @@
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "テキストエディットを終了"
+            "value" : "QuickLook Videoを終了"
           }
         },
         "ko" : {
@@ -795,6 +795,12 @@
             "value" : "Il momento in cui scattare un'istantanea per le miniature nelle finestre di Finder.\nSolo per i file che non contengono copertine."
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Finderウインドウのサムネール用スナップショットを撮る時刻です。\nカバーアートを含まないファイルにのみ適用されます。"
+          }
+        },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1242,6 +1248,12 @@
             "value" : "Rilancia Finder e rigenera miniature."
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Finderを再起動してサムネールを再生成します。"
+          }
+        },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1575,6 +1587,12 @@
             "value" : "Segnalazioni di crash trovate"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "クラッシュレポートが見つかりました"
+          }
+        },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1668,6 +1686,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Nota:\n- Avrai bisogno di un account GitHub per segnalare un problema. È possibile registrarne uno nella fase successiva.\n- Il formato del file sarà incluso nel nuovo Problema.\n- Nessun nome di file o altro contenuto di file sarà inviato.\n- Potrai rivedere il nuovo problema prima della presentazione."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "注:\n- Issueを報告するにはGitHubアカウントが必要です。次の手順で登録できます。\n- ファイル形式が新しいIssueに含まれます。\n- ファイル名やその他のファイル内容は送信されません。\n- 送信前に新しいIssueを確認できます。"
           }
         },
         "ko" : {
@@ -2111,6 +2135,12 @@
             "value" : "Trascina un file video problematico qui"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "問題のある動画ファイルをここにドロップ"
+          }
+        },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
@@ -2359,7 +2389,7 @@
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "テキストエディットヘルプ"
+            "value" : "QuickLook Video ヘルプ"
           }
         },
         "ko" : {
@@ -2836,6 +2866,12 @@
             "value" : "Un file zip è stato posizionato sul tuo desktop:"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "zipファイルがデスクトップに置かれました:"
+          }
+        },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
@@ -3177,6 +3213,12 @@
             "value" : "Questa applicazione fornisce due estensioni multimediali:"
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このアプリは2つのメディア機能拡張を提供します:"
+          }
+        },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
@@ -3406,7 +3448,7 @@
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "テキストエディットを非表示"
+            "value" : "QuickLook Videoを非表示"
           }
         },
         "ko" : {
@@ -3502,6 +3544,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Ci sono alcune segnalazioni di crash recenti per i plugin di questa app"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このアプリのプラグインに関する最近のクラッシュレポートがあります"
           }
         },
         "ko" : {
@@ -3722,6 +3770,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Trascina file video qui"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "動画ファイルをここにドロップ"
           }
         },
         "ko" : {
@@ -4057,6 +4111,12 @@
             "value" : "Trascina il file da usare come copertina qui.\nLascia vuoto per rimuovere copertine esistenti."
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "カバーアートに使うファイルをここにドロップしてください。\n空のままにすると既存のカバーアートが削除されます。"
+          }
+        },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
@@ -4157,6 +4217,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Si prega di allegarlo al tuo problema GitHub."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GitHubのIssueに添付してください。"
           }
         },
         "ko" : {
@@ -4487,6 +4553,12 @@
             "value" : "Questi devono essere abilitati in Impostazioni di Sistema.\nPremi di nuovo Aggiorna dopo aver abilitato queste estensioni multimediali."
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "これらをシステム設定で有効にする必要があります。\nメディア機能拡張を有効にした後、もう一度「更新」を押してください。"
+          }
+        },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
@@ -4814,6 +4886,12 @@
             "value" : "La copertina è visualizzata nelle miniature di Finder e nelle anteprime statiche di Quicklook.\n\nÈ possibile aggiungere, sostituire o rimuovere copertine nei file MP4, M4V, MKV e WEBM.\n\nCover art deve essere fornito come file JPEG o PNG."
           }
         },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "カバーアートはFinderのサムネールと静的なQuickLookプレビューに表示されます。\n\nMP4、M4V、MKV、WEBMファイルのカバーアートを追加・置換・削除できます。\n\nカバーアートはJPEGまたはPNGファイルで用意してください。"
+          }
+        },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
@@ -5021,6 +5099,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Abilita estensioni multimediali"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "メディア機能拡張を有効化"
           }
         },
         "ko" : {
